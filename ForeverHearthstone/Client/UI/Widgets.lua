@@ -3658,6 +3658,23 @@ local function shakeStart(s, amount)
   s.age = 0
 end
 
+--[[ A KICK: the table jolts ALONG a blow, not just jitters -- pushed the
+     way the hit was travelling, then back, over KICK_TIME (docs/53). Shares
+     the shake's anchor, so the window still ends exactly where it was. ]]
+local KICK_TIME = 0.16
+local function kickStart(s, kx, ky)
+  if not s then return end
+  if not s.anchor then
+    local point, rel, relPoint, x, y = s.frame:GetPoint(1)
+    s.anchor = { point = point, rel = rel, relPoint = relPoint, x = x or 0, y = y or 0 }
+  end
+  -- the stronger kick wins, as the stronger shake does
+  if (kx or 0) ^ 2 + (ky or 0) ^ 2 >= (s.kx or 0) ^ 2 + (s.ky or 0) ^ 2 or (s.kickAge or 1) >= KICK_TIME then
+    s.kx, s.ky, s.kickAge = kx or 0, ky or 0, 0
+  end
+  if s.amount <= 0 then s.amount, s.age = 0.001, 0.28 - KICK_TIME end
+end
+
 local function shakeTick(s, dt, rand)
   if s.amount <= 0 or not s.anchor then return false end
   rand = rand or math.random
@@ -3665,6 +3682,17 @@ local function shakeTick(s, dt, rand)
   local decay = math.max(0, 1 - s.age / 0.28)
   local a = s.amount * decay
   local ax, ay = (rand() - 0.5) * 2 * a, (rand() - 0.5) * 2 * a
+  if s.kickAge then
+    s.kickAge = s.kickAge + dt
+    local k = s.kickAge / KICK_TIME
+    if k >= 1 then s.kickAge, s.kx, s.ky = nil, 0, 0
+    else
+      -- out fast, back slower: a jolt, not a slide
+      local f = k < 0.25 and (k / 0.25) or (1 - (k - 0.25) / 0.75) ^ 2
+      ax, ay = ax + (s.kx or 0) * f, ay + (s.ky or 0) * f
+      if decay <= 0 then decay = 0.0001 end
+    end
+  end
   local anc = s.anchor
   s.frame:ClearAllPoints()
   s.frame:SetPoint(anc.point, anc.rel, anc.relPoint, anc.x + ax, anc.y + ay)
@@ -3685,6 +3713,7 @@ end
      or reset mid-shake: TickShake never runs on a hidden frame, so without this
      the window stayed a few pixels off where the player had put it. ]]
 local function shakeStop(s)
+  if s then s.kickAge, s.kx, s.ky = nil, 0, 0 end
   if not (s and s.anchor) then if s then s.amount = 0 end; return end
   local anc = s.anchor
   s.frame:ClearAllPoints()
@@ -3695,7 +3724,23 @@ end
 W.NewShake = newShake
 W.StopShake = shakeStop
 W.Shake = shakeStart
+W.Kick = kickStart
 W.TickShake = shakeTick
+W.KICK_TIME = KICK_TIME
+
+--[[ GREY: a dying minion drains of colour before it breaks (docs/53). The
+     portrait, its frame and its legendary dragon; undone by passing false.
+     SetDesaturated is on every client's Texture; guarded anyway. ]]
+function W.SetDesaturated(w, on)
+  if not w then return end
+  on = on and true or false
+  if (w.desaturated or false) == on then return end
+  w.desaturated = on
+  for _, key in ipairs({ "art", "skin", "legend", "taunt" }) do
+    local t = w[key]
+    if t and t.SetDesaturated then t:SetDesaturated(on) end
+  end
+end
 
 local function makeVignette(parent)
   local t = parent:CreateTexture(nil, "OVERLAY")
@@ -3791,8 +3836,12 @@ end
      A tween is a from-rect, a to-rect and a clock. Cheap enough to run on every
      card in the hand, and it degrades correctly -- a widget with no previous
      rect simply appears, which is right for a card that was just drawn. ]]
-local function newTween(w, from, to, dur)
-  return { w = w, from = from, to = to, dur = dur or 0.18, age = 0 }
+--[[ `ease` (a function of 0..1) replaces the default quadOut; `arc` bows the
+     path up (+) or down (-) by that many pixels at its middle -- a drawn card
+     arcs out of the deck; `flip` (0..1) turns a face-down card face up that
+     far along (docs/53). ]]
+local function newTween(w, from, to, dur, ease, arc, flip)
+  return { w = w, from = from, to = to, dur = dur or 0.18, age = 0, ease = ease, arc = arc, flip = flip }
 end
 
 local function easeOut(v) return 1 - (1 - v) * (1 - v) end
@@ -3813,17 +3862,19 @@ local function easeOut(v) return 1 - (1 - v) * (1 - v) end
      blending it would animate the padding rather than the card. ]]
 local function tweenTick(t, dt, apply)
   t.age = t.age + dt
-  local v = math.min(1, t.age / t.dur)
-  local e = easeOut(v)
+  local v = math.max(0, math.min(1, t.age / t.dur))
+  local e = t.ease and t.ease(v) or easeOut(v)
   local fromRot, toRot = t.from.rot or 0, t.to.rot or 0
-  local r = {
-    x = t.from.x + (t.to.x - t.from.x) * e,
-    y = t.from.y + (t.to.y - t.from.y) * e,
-    w = t.from.w + (t.to.w - t.from.w) * e,
-    h = t.from.h + (t.to.h - t.from.h) * e,
-    rot = fromRot + (toRot - fromRot) * e,
-    lean = t.to.lean or t.from.lean,
-  }
+  -- one rect per tween, reused every tick (the card layout copies it)
+  local r = t.scratch or {}
+  t.scratch = r
+  r.x = t.from.x + (t.to.x - t.from.x) * e
+  r.y = t.from.y + (t.to.y - t.from.y) * e + (t.arc or 0) * 4 * v * (1 - v)
+  r.w = t.from.w + (t.to.w - t.from.w) * e
+  r.h = t.from.h + (t.to.h - t.from.h) * e
+  r.rot = fromRot + (toRot - fromRot) * e
+  r.lean = t.to.lean or t.from.lean
+  if t.flip and v >= t.flip and t.w.faceDown then W.SetFaceDown(t.w, false) end
   apply(t.w, r)
   return v < 1
 end

@@ -6,7 +6,7 @@
 ## Title: Forever Hearthstone
 ## Notes: A faithful recreation of Hearthstone's Basic, Classic, Naxxramas and Goblins vs Gnomes sets, played between two players sitting near each other in the world.
 ## Author: bbwfan85
-## Version: 1.3.0
+## Version: 1.4.0
 ## IconTexture: Interface\AddOns\ForeverHearthstone\Art\minimap-icon.tga
 ## AddonCompartmentFunc: ForeverHearthstone_OnAddonCompartmentClick
 ## SavedVariables: ForeverHearthstoneDB
@@ -42,6 +42,7 @@ Data\DbfIds.lua
 Data\Effects\Generated.lua
 Data\Effects\Handwritten.lua
 
+Client\Secrets.lua
 Client\Assets\HearthstoneArt.lua
 Client\Assets\ArtCrop.lua
 Client\Assets\CardText.lua
@@ -52,10 +53,13 @@ Client\Assets\HeroVoice.lua
 Client\Assets\GenericArt.lua
 Client\Assets\Resolver.lua
 Client\FX\Timeline.lua
+Client\FX\Flipbook.lua
 Client\FX\Choreography.lua
 Client\FX\SpellFX.lua
+Client\FX\Signature.lua
 Client\FX\Director.lua
 Client\FX\Sounds.lua
+Client\FX\Reel.lua
 Client\UI\Layout.lua
 Client\UI\CollectionLayout.lua
 Client\Actions.lua

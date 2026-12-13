@@ -171,8 +171,23 @@ function Bus:Raise(event, payload)
                               burned = payload.burned,
                               -- what was burned, for the client to show (a
                               -- revealed card: Hearthstone shows both players)
-                              cardId = (payload.burned or event == ns.EVENT.CARD_BURNED)
-                                and (payload.cardId or (payload.entity and payload.entity.cardId)) or nil }
+                              -- -- and which Secret was revealed, for the same
+                              -- reason: once it triggers, it is public
+                              cardId = (payload.burned or event == ns.EVENT.CARD_BURNED
+                                        or event == ns.EVENT.SECRET_REVEALED)
+                                and (payload.cardId or (payload.entity and payload.entity.cardId)) or nil,
+                              --[[ PRESENTATION ONLY, like `isCombat`: never
+                                   hashed (StateHash reads event and src) and
+                                   read by nothing in the engine.
+                                   `defenderId` is where an attack actually
+                                   went, after Misdirection or Noble Sacrifice
+                                   moved it. `secret` is the seq of the
+                                   SECRET_REVEALED whose effect raised this
+                                   event, so the client can show the effect as
+                                   the Secret's, after the Secret is shown. ]]
+                              defenderId = payload.defender and payload.defender.instanceId,
+                              secret = self.revealing }
+  if event == ns.EVENT.SECRET_REVEALED then self.lastReveal = self.seq end
 
   --[[ SECRETS RESOLVE INLINE, not on the queue.
 
@@ -215,9 +230,14 @@ function Bus:Raise(event, payload)
       self.game:RevealSecret(s)              -- removes from zone BEFORE running
       if spec.cancels then payload.cancelled = true end
       self.blockDepth = self.blockDepth + 1
+      -- presentation tag only (see the log entry above); restored, not cleared,
+      -- so a Secret revealed inside another's effect keeps the outer one's
+      local outer = self.revealing
+      self.revealing = self.lastReveal
       Ops.Run(self.game, spec.ops, ctx)
       self.game:RecalcAuras()
       self.game:ProcessDeaths()
+      self.revealing = outer
       self.blockDepth = self.blockDepth - 1
       if spec.exclusive then break end       -- only one such secret per event
     end
@@ -257,7 +277,7 @@ function Bus:ResolveQueued(events)
     local src = item.ctx and item.ctx.source
     if src then
       self.fired[#self.fired + 1] = { instanceId = src.instanceId, cardId = src.cardId,
-                                      controller = src.controller }
+                                      controller = src.controller, seq = self.seq }
     end
     self.blockDepth = self.blockDepth + 1
     Ops.Run(self.game, item.ops, item.ctx)
@@ -279,7 +299,10 @@ function Bus:Block(fn)
   self.blockDepth = self.blockDepth + 1
   local ok, err = pcall(fn)
   self.blockDepth = self.blockDepth - 1
-  if not ok then self.game:Error("block error: " .. tostring(err)) end
+  if not ok then
+    self.revealing = nil   -- an effect that threw never got to restore its tag
+    self.game:Error("block error: " .. tostring(err))
+  end
   if self.blockDepth == 0 then self:Drain() end
 end
 
@@ -308,8 +331,9 @@ function Bus:DrainInner()
     for _, item in ipairs(batch) do
       local src = item.trigger and item.ctx and item.ctx.source
       if src then
+        -- `seq`: where in the log it fired, so the client can order its beat
         self.fired[#self.fired + 1] = { instanceId = src.instanceId, cardId = src.cardId,
-                                        controller = src.controller }
+                                        controller = src.controller, seq = self.seq }
       end
       if item.secret then
         self:RunDeferredSecret(item)
@@ -338,7 +362,10 @@ function Bus:RunDeferredSecret(item)
   if spec.cond and not ns.Conditions.Eval(self.game, spec.cond, ctx) then return end
   self.game:RevealSecret(s)
   self.blockDepth = self.blockDepth + 1
+  local outer = self.revealing
+  self.revealing = self.lastReveal
   Ops.Run(self.game, spec.ops, ctx)
+  self.revealing = outer
   self.blockDepth = self.blockDepth - 1
 end
 

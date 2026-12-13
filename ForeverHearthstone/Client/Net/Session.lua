@@ -114,7 +114,8 @@ function Session.New(opts)
   s.me       = { name = opts.name or "you", class = opts.class or "MAGE",
                  deck = opts.deck, level=opts.level, guid=opts.guid,
                  wins = opts.wins, losses = opts.losses,
-                 rank = opts.rank, legend = opts.legend }
+                 rank = opts.rank, legend = opts.legend,
+                 faction = Session.ReadFaction(opts.faction) }
   s.peer     = {}
   s.nonce    = opts.nonce or tostring(math.floor((opts.now or 0) * 1000) + 1)
   s.hashes   = {}          -- turn -> our own fingerprint, for late comparison
@@ -238,7 +239,25 @@ function Session:SendHello(role)
             --[[ 16-17: the bot-ladder rank (Client/Ladder.lua) and Legend number.
                  Trailing and optional: a 1.1 client ignores them and sends
                  none, so no protocol bump (docs/45). ]]
-            self.me.rank or "", self.me.legend or "")
+            self.me.rank or "", self.me.legend or "",
+            --[[ 18: our faction, "A" or "H" ("" unknown), 2026-12-13: duels are
+                 between players of the same faction (the owner's rule). Both
+                 the challenge ("c") and the answer ("a") carry it. Protocol 11
+                 never shipped without it; a HELLO lacking it still reads as
+                 "unknown", which blocks nothing. ]]
+            self.me.faction or "")
+end
+
+--- "A" / "H" (or "Alliance" / "Horde") -> "A" / "H"; anything else -> nil (unknown).
+function Session.ReadFaction(v)
+  if v == "A" or v == "Alliance" then return "A" end
+  if v == "H" or v == "Horde" then return "H" end
+  return nil
+end
+
+--- Two factions, both known and different? (Unknown on either side is not.)
+function Session.OtherFaction(a, b)
+  return a ~= nil and b ~= nil and a ~= b
 end
 
 function Session:ReadPeerPosition(x, y, z, instance)
@@ -797,6 +816,21 @@ handlers[KIND.HELLO] = function(s, msg)
   s.peer.wins, s.peer.losses = tonumber(msg[8]), tonumber(msg[9])
   s.peer.rank, s.peer.legend = Session.ReadRank(msg[16], msg[17])
   s:ReadPeerPosition(msg[11], msg[12], msg[13], msg[14])
+  s.peer.faction = Session.ReadFaction(msg[18])
+  --[[ THE OTHER FACTION never duels (the owner, 2026-12-13). Main drops a
+       stranger's challenge before it gets here; this is the backstop for
+       every HELLO a session itself receives: an answer to our challenge, a
+       crossing challenge, a rematch's. An incoming one is ended in silence,
+       like any refused challenge; ours is called off, saying why. ]]
+  if Session.OtherFaction(s.me.faction, s.peer.faction) then
+    if s.state == S.IDLE then
+      s.state, s.abortReason = S.ABORTED, "faction"
+      return
+    end
+    s:Abort("faction", ("%s is on the other faction - duels are between players of the same faction.")
+      :format(tostring(s.peer.name or "they")))
+    return
+  end
 
   if s.state == S.IDLE then
     --[[ An unsolicited HELLO is an incoming challenge. The player answers it --

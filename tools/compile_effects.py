@@ -304,6 +304,10 @@ CONDITION DSL
   PayloadCardIs(CARDID) -- identity of the card in the payload. Gallywix needs
                       it to refuse its own Coin, or the opponent playing that
                       Coin re-triggers it into an unbounded engine.
+  HandFull         -- 10 cards in hand (Duplicate does not activate)
+  PayloadEntityAlive -- the payload's minion is still in play and not dying
+                      (Snipe, Mirror Entity)
+  PayloadCanRedirect -- an attack has somewhere else to go (Misdirection)
   Combinators:  not X      X and Y      X or Y
 
 KEYWORDS accepted anywhere a KW is taken
@@ -697,7 +701,11 @@ def parse_cond(s, row):
               "lastdrawnisminion":"LastDrawnIsMinion",
               "lastdrawnisbeast":"LastDrawnIsBeast",
               "nominionplayedthisturn":"NoMinionPlayedThisTurn",
-              "payloadspellhasminiontarget":"PayloadSpellHasMinionTarget"}
+              "payloadspellhasminiontarget":"PayloadSpellHasMinionTarget",
+              # a Secret that cannot happen is not spent (Engine/Conditions.lua)
+              "handfull":"HandFull",
+              "payloadentityalive":"PayloadEntityAlive",
+              "payloadcanredirect":"PayloadCanRedirect"}
     if low in SIMPLE:
         return '{c="%s"}' % SIMPLE[low]
     err(row, f"unknown condition {s!r}")

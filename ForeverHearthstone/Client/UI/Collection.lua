@@ -1831,7 +1831,9 @@ function CollectionUI:LabelCraftButtons(entry, craft, dust)
   end
   if not v.craftable then
     craft.text:SetText("Craft")
-    return "Basic cards are granted, not crafted"
+    -- the Basic reason only for a Basic card (Naxxramas crafts: Collection.SET_DUST)
+    if entry.printed.set == "CORE" then return "Basic cards are granted, not crafted" end
+    return "This card cannot be crafted"
   end
   craft.text:SetText(("Craft %d"):format(v.craft))
   if have >= v.craft then

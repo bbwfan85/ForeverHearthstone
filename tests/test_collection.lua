@@ -163,6 +163,143 @@ H.suite("collection: you cannot craft another class's card", function(ns, H)
   H.ok(why:find("another class"), "by class, not by dust")
 end)
 
+--=========================================================== Naxxramas dust
+
+--[[ 2026-12-13, docs/04: the owner's call that bad luck or one missing card
+     must never block a deck. The pin carries no dust for an adventure, so
+     these values are Hearthstone's standard ones by rarity (Collection.SET_DUST).
+     Zombie Chow, Deathlord, Echoing Ooze, Maexxna; Duplicate is the Mage's. ]]
+local NAXX_PRICES = {
+  FP1_001 = { craft = 40,   de = 5,   deGolden = 50 },     -- COMMON
+  FP1_009 = { craft = 100,  de = 20,  deGolden = 100 },    -- RARE
+  FP1_003 = { craft = 400,  de = 100, deGolden = 400 },    -- EPIC
+  FP1_010 = { craft = 1600, de = 400, deGolden = 1600 },   -- LEGENDARY
+}
+
+H.suite("collection: Naxxramas cards craft at Hearthstone's standard prices", function(ns, H)
+  local c = newCollection(ns)
+  for id, want in pairs(NAXX_PRICES) do
+    local v = c:DustValues(id)
+    H.ok(v and v.craftable, id .. " is craftable")
+    H.eq(v.craft, want.craft, id .. " crafts for its rarity's price")
+    H.eq(v.de, want.de, id .. " disenchants for its rarity's value")
+    H.eq(v.deGolden, want.deGolden, id .. " golden disenchants for its rarity's value")
+  end
+  -- every collectible Naxx card, class cards too, and the same as a Classic card of its rarity
+  local classic = {}
+  for _, p in pairs(ns.PrintedCards) do
+    if p.set == "EXPERT1" and p.dustHS then classic[p.rarity] = p.dustHS end
+  end
+  local n = 0
+  for id, p in pairs(ns.PrintedCards) do
+    if p.set == "NAXX" and p.collectible then
+      n = n + 1
+      local v = c:DustValues(id)
+      H.ok(v.craftable, p.name .. " is craftable")
+      H.eq(v.craft, classic[p.rarity][1], p.name .. " costs what a Classic " .. p.rarity .. " costs")
+      H.eq(v.de, classic[p.rarity][3], p.name .. " gives what a Classic " .. p.rarity .. " gives")
+    elseif p.set == "NAXX" then
+      H.notOk(c:DustValues(id).craftable, p.name .. " (not collectible) is no recipe")
+    end
+  end
+  H.eq(n, 30, "all 30 collectible Naxx cards")
+end)
+
+H.suite("collection: crafting a Naxxramas card keeps every rule", function(ns, H)
+  local c, account = newCollection(ns, "MAGE")
+  account.dust = 1599
+  local ok, why = c:Craft("FP1_010")
+  H.notOk(ok, "one dust short of Maexxna is short")
+  H.ok(why:find("not enough dust"), "and says so: " .. tostring(why))
+  account.dust = 1600
+  H.ok(c:Craft("FP1_010"), "with exactly 1600 it crafts")
+  H.eq(c:Dust(), 0, "spending all of it")
+  local n, g = c:Owned("FP1_010")
+  H.eq(n, 1, "as a normal copy"); H.eq(g, 0, "never a golden")
+  account.dust = 99999
+  ok, why = c:Craft("FP1_010")
+  H.notOk(ok, "a second legendary is refused")
+  H.ok(why:find("most copies"), "by the copy limit: " .. tostring(why))
+  H.ok(c:Craft("FP1_001")); H.ok(c:Craft("FP1_001"), "two Zombie Chows")
+  H.notOk(c:Craft("FP1_001"), "and not a third")
+  ok, why = c:Craft("FP1_020")                   -- Avenge, PALADIN
+  H.notOk(ok, "another class's Naxx card is refused")
+  H.ok(why:find("another class"), "by class: " .. tostring(why))
+  H.ok(c:Craft("FP1_018"), "the Mage's own Naxx card, Duplicate, crafts")
+end)
+
+H.suite("collection: a Naxxramas copy disenchants for its rarity", function(ns, H)
+  local c = newCollection(ns, "MAGE")
+  for id, want in pairs(NAXX_PRICES) do
+    c:Add(id, 1)
+    local before = c:Dust()
+    local ok, gained = c:Disenchant(id)
+    H.ok(ok, id .. " disenchants")
+    H.eq(gained, want.de, id .. " for " .. want.de)
+    H.eq(c:Dust() - before, want.de, "and the dust arrives")
+    c:Add(id, 1, true)
+    ok, gained = c:Disenchant(id, true)
+    H.ok(ok and gained == want.deGolden, id .. " golden for " .. want.deGolden)
+  end
+end)
+
+H.suite("collection: a level-granted Naxx class card cannot be disenchanted", function(ns, H)
+  --[[ No dust from the grant: the free copies are protected exactly as the
+       granted Classic ones are; only a copy beyond them is worth dust. ]]
+  local c = newCollection(ns, "MAGE")
+  c:GrantForLevel("MAGE", 60)
+  H.eq(c:Count("FP1_018"), 2, "Duplicate is granted by 60")
+  local ok, why = c:Disenchant("FP1_018")
+  H.notOk(ok, "a granted copy is not dust")
+  H.ok(why and why:find("level%-granted"), "and says why: " .. tostring(why))
+  H.eq(c:Count("FP1_018"), 2, "both copies kept")
+  c:Add("FP1_018", 1)
+  ok = c:Disenchant("FP1_018")
+  H.ok(ok, "an extra copy beyond them may go")
+  H.notOk(c:Disenchant("FP1_018"), "and stops at the granted two")
+  -- before the grant, a crafted copy is the player's own, to dust as they like
+  local early = newCollection(ns, "MAGE")
+  early:GrantForLevel("MAGE", 35)
+  H.eq(early:Count("FP1_018"), 0, "not granted yet at 35")
+  early.account.dust = 40
+  H.ok(early:Craft("FP1_018"), "so it can be crafted")
+  local ok2, gained = early:Disenchant("FP1_018")
+  H.ok(ok2 and gained == 5, "and disenchanted for 5, a loss of 35")
+end)
+
+H.suite("collection: a surplus Naxx copy from a pack dusts at its rarity's value", function(ns, H)
+  --[[ The same as any other surplus (Packs.Open): it becomes dust as it opens
+       and the reveal says how much. Before SET_DUST a spare Naxx legendary fell
+       back to the Basic 5 dust. ]]
+  local c = newCollection(ns, "MAGE")
+  c:Add("FP1_010", 1)
+  c:AddPack("HEARTHSTONE", 1)
+  local real = ns.Packs.Generate
+  ns.Packs.Generate = function()
+    return { cards = { { cardId = "FP1_010", rarity = "LEGENDARY", golden = false } } }
+  end
+  local pack = ns.Packs.Open(c, "HEARTHSTONE", {})
+  ns.Packs.Generate = real
+  H.ok(pack, "the pack opened")
+  local card = pack.cards[1]
+  H.ok(card.extra, "the second Maexxna is an extra")
+  H.eq(card.dust, 400, "and became 400 dust")
+  H.eq(c:Dust(), 400, "which is in the pool")
+  H.eq(c:Count("FP1_010"), 1, "leaving the one a deck can use")
+end)
+
+H.suite("collection: only a Basic card is told it is Basic", function(ns, H)
+  local c = newCollection(ns)
+  c.account.dust = 99999
+  local ok, why = c:Craft("CS2_182")             -- Chillwind Yeti, Basic
+  H.notOk(ok, "a Basic card is still refused")
+  H.ok(why:find("Basic cards are granted"), "with the Basic reason: " .. tostring(why))
+  ok, why = c:Craft("EX1_062")                   -- Old Murk-Eye, a reward card
+  H.notOk(ok, "a reward card is not craftable")
+  H.notOk(why:find("Basic"), "and is not told it is Basic: " .. tostring(why))
+  H.ok(why:find("cannot be crafted"), "it is told it cannot be crafted")
+end)
+
 H.suite("collection: extras are the copies no deck could use", function(ns, H)
   local c = newCollection(ns)
   c:Add("CS2_182", 3)                    -- three Yetis: one too many

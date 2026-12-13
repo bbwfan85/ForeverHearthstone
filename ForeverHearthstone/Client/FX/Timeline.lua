@@ -83,10 +83,56 @@ E.bounceOut = function(t)
   return n * t * t + 0.984375
 end
 
+--[[ THE MOTION-FEEL CURVES (docs/53). Hearthstone's motion is almost never
+     linear: a strike ACCELERATES into its target (quint/cubic in), a card
+     DECELERATES into its rest (quint/cubic out), and anything that lands
+     overshoots and settles (back, spring). These are the vocabulary the
+     choreographies use; every one starts at exactly 0 and ends at exactly 1. ]]
+E.quartIn  = function(t) return t * t * t * t end
+E.quartOut = function(t) local f = 1 - t; return 1 - f * f * f * f end
+E.quintIn  = function(t) return t * t * t * t * t end
+E.quintOut = function(t) local f = 1 - t; return 1 - f * f * f * f * f end
+E.quintInOut = function(t)
+  if t < 0.5 then return 16 * t * t * t * t * t end
+  local f = -2 * t + 2
+  return 1 - f * f * f * f * f / 2
+end
+E.sineInOut = function(t) return 0.5 - 0.5 * math.cos(math.pi * t) end
+E.expoOut = function(t)
+  if t >= 1 then return 1 end
+  return 1 - 2 ^ (-10 * t)
+end
+E.backInOut = function(t, s)
+  s = (s or 1.70158) * 1.525
+  if t < 0.5 then
+    local f = 2 * t
+    return f * f * ((s + 1) * f - s) / 2
+  end
+  local f = 2 * t - 2
+  return (f * f * ((s + 1) * f + s) + 2) / 2
+end
+--[[ A DAMPED SPRING: shoots past 1, comes back under it, settles. Softer than
+     elasticOut (which rings like a struck bell) -- this is a minion springing
+     back after a blow, or a card snapping into a slot. `k` is how many half
+     swings it makes, `damp` how fast they die. Exactly 1 at t = 1. ]]
+E.springOut = function(t, k, damp)
+  if t <= 0 then return 0 end
+  if t >= 1 then return 1 end
+  k, damp = k or 2.5, damp or 5.5
+  return 1 - math.exp(-damp * t) * math.cos(k * math.pi * t) * (1 - t)
+end
+
 --- Resolve an easing name or function to a function. Unknown names fall back to
 --- linear rather than erroring, so a typo in a choreography degrades gracefully.
+--- A table `{ "backOut", 1.2 }` binds parameters (an overshoot, a spring's
+--- swings) once, when the choreography is BUILT -- never per frame.
 function Timeline.Ease(e)
   if type(e) == "function" then return e end
+  if type(e) == "table" then
+    local f = E[e[1] or "linear"] or E.linear
+    local a, b = e[2], e[3]
+    return function(t) return f(t, a, b) end
+  end
   return E[e or "linear"] or E.linear
 end
 
@@ -119,6 +165,22 @@ function Timeline:Over(at, dur, ease, label, fn)
   return self
 end
 
+--[[ Run `fn` once at the END of every tick, after every track has run.
+
+     This is how a choreography poses an actor ONCE per frame even though
+     several tracks move it at the same time (a lift scaling it, a lunge moving
+     it, a death dropping it): the tracks only write numbers, and the post-step
+     hands them to the stage in one call. Each stage write of a card re-lays the
+     whole card out, so three writes a frame was three layouts a frame.
+
+     A post-step is not a track: it has no time, so a Secret's InsertGap can
+     never leave it behind. ]]
+function Timeline:Post(fn)
+  self.post = self.post or {}
+  self.post[#self.post + 1] = fn
+  return self
+end
+
 --- Append a segment starting where the timeline currently ends. Convenience for
 --- writing choreographies as a readable sequence rather than absolute offsets.
 function Timeline:Then(dur, ease, label, fn)
@@ -131,6 +193,44 @@ function Timeline:With(lead, dur, ease, label, fn)
   local at = self.duration - (lead or 0)
   if at < 0 then at = 0 end
   return self:Over(at, dur, ease, label, fn)
+end
+
+--[[ Open a pause of `dur` seconds at `at`: every track that starts at or after
+     `at` moves later by `dur`, everything before it is untouched. This is how a
+     Secret interrupts an action -- the attacker winds up, the Secret is shown,
+     and only THEN does the blow land -- without each choreography having to
+     know that Secrets exist. ]]
+--[[ A track already MOVING at `at` (an attacker part-way through its lunge)
+     is HELD there for the gap -- frozen mid-motion while the Secret is shown --
+     and finishes afterwards (docs/55). It used to run on through the gap. ]]
+local function holdsBefore(tr, t)
+  local held = 0
+  for _, h in ipairs(tr.holds or {}) do
+    if t > h.at then held = held + math.min(h.dur, t - h.at) end
+  end
+  return held
+end
+local function span(tr)
+  local s = tr.dur
+  for _, h in ipairs(tr.holds or {}) do s = s + h.dur end
+  return s
+end
+function Timeline:InsertGap(at, dur)
+  if not (at and dur and dur > 0) then return self end
+  local total = 0
+  for _, tr in ipairs(self.tracks) do
+    if tr.at >= at - 1e-9 then
+      tr.at = tr.at + dur
+      for _, h in ipairs(tr.holds or {}) do h.at = h.at + dur end
+    elseif tr.dur > 0 and tr.at + span(tr) > at + 1e-9 then
+      for _, h in ipairs(tr.holds or {}) do if h.at >= at - 1e-9 then h.at = h.at + dur end end
+      tr.holds = tr.holds or {}
+      tr.holds[#tr.holds + 1] = { at = at, dur = dur }
+    end
+    if tr.at + span(tr) > total then total = tr.at + span(tr) end
+  end
+  self.duration = math.max(total, self.duration > at and self.duration + dur or self.duration)
+  return self
 end
 
 function Timeline:Start()
@@ -173,7 +273,7 @@ function Timeline:Tick(dt)
         if tr.fn then runTrack(tr) end
       end
     else
-      local raw = (self.t - tr.at) / tr.dur
+      local raw = (self.t - tr.at - (tr.holds and holdsBefore(tr, self.t) or 0)) / tr.dur
       if raw >= 0 and not tr.done then
         if not tr.fired then
           tr.fired = true
@@ -185,6 +285,20 @@ function Timeline:Tick(dt)
           if tr.fn then runTrack(tr, tr.ease(1), 1) end
         else
           if tr.fn then runTrack(tr, tr.ease(raw), raw) end
+        end
+      end
+    end
+  end
+  local post = self.post
+  if post then
+    for i = 1, #post do
+      local fn = post[i]
+      if fn then
+        local ok, err = pcall(fn)
+        if not ok then
+          post[i] = false   -- reported once, like a failing track, then dropped
+          local handler = rawget(_G, "geterrorhandler")
+          if handler then pcall(handler(), ("timeline post %s: %s"):format(tostring(self.name), tostring(err))) end
         end
       end
     end

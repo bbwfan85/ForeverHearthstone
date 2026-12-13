@@ -244,7 +244,10 @@ local function newFrame(kind, name, parent, template)
     __frameKind = kind, name = name, parent = parent, template = template,
     w = 0, h = 0, shown = true, alpha = 1, scale = 1,
     points = {}, scripts = {}, registered = {}, children = {}, regions = {},
-    strata = "MEDIUM", level = 1,
+    -- a new frame sits one level above its parent, as in the client
+    -- (a frame may keep a child in a field called `level`: only a number counts, docs/11)
+    strata = "MEDIUM", level = (type(parent) == "table" and type(rawget(parent, "level")) == "number"
+                                 and rawget(parent, "level") or 0) + 1,
     -- Screen-space fields read by GetLeft/GetBottom. They must EXIST, because
     -- strict() routes any missing key through __index and would error on a plain
     -- data read. The stub places frames at the origin; tests that care about
@@ -316,7 +319,26 @@ frameMethods.SetScale        = function(s, v) s.scale = v; return s end
 frameMethods.GetScale        = function(s) return s.scale end
 frameMethods.SetFrameStrata  = function(s, v) s.strata = v; return s end
 frameMethods.GetFrameStrata  = function(s) return s.strata end
-frameMethods.SetFrameLevel   = function(s, v) s.level = v; return s end
+--[[ AS THE CLIENT DOES: a frame's children keep their offset from it when
+     its level changes (unless fixed: SetFixedFrameLevel). Two frames at the
+     SAME level have their regions sorted together by draw layer -- one card's
+     text over another's frame -- which is why each card needs its own level
+     (tests/test_signature.lua, docs/55). ]]
+local function shiftChildren(s, d)
+  for _, c in ipairs(rawget(s, "children") or {}) do
+    if type(c) == "table" and not rawget(c, "fixedLevel") and type(rawget(c, "level")) == "number" then
+      c.level = rawget(c, "level") + d
+      shiftChildren(c, d)
+    end
+  end
+end
+frameMethods.SetFrameLevel   = function(s, v)
+  local d = (type(rawget(s, "level")) == "number") and (v - rawget(s, "level")) or 0
+  s.level = v
+  if d ~= 0 then shiftChildren(s, d) end
+  return s
+end
+frameMethods.SetFixedFrameLevel = function(s, v) s.fixedLevel = v and true or nil; return s end
 frameMethods.GetFrameLevel   = function(s) return s.level end
 frameMethods.SetToplevel     = function(s, v) s.toplevel = v; return s end
 frameMethods.Raise           = function(s) s.raised = true; return s end
@@ -481,8 +503,62 @@ function Stub.Secret()
   return p
 end
 
+--[[ SECRET MODE (tests/test_secretvalues.lua). Forever can answer ANY unit
+     read with a secret, in the open world as well as in instances -- a
+     level-48 elite's UnitCreatureType did, and Drops.Eligible threw on every
+     kill. In secret mode every API below answers with secrets instead of the
+     stub's usual values.
+
+     Each entry is the PLAIN tail a real call returns after its first value.
+     That tail is what made the shipped bug: UnitCreatureType returns (name,
+     creatureTypeID), so `Plain(UnitCreatureType(unit))` handed back the ID as
+     its fallback. With `plainTail` the tail answers with these plausible plain
+     values (the trap for a missing truncation, e.g. IsInInstance's "raid");
+     without it the tail is secret too, as Forever's was. `keep` names APIs
+     left real, so a run can get past "does the unit exist" into deeper code. ]]
+Stub.SECRET_APIS = {
+  UnitName = { "Realm" }, UnitFullName = { "Realm" }, UnitClass = { "MAGE", 8 },
+  UnitRace = { "Human", 1 }, UnitCreatureType = { 7 }, UnitFactionGroup = { "Alliance" },
+  UnitPosition = { 0, 0, 0 }, UnitDistanceSquared = { true }, IsInInstance = { "raid" },
+  GetPlayerInfoByGUID = { "MAGE", "Human", "Human", 2, "Tester", "Realm" },
+  GetUnitSpeed = { 7, 7, 4.5 }, GetGuildInfo = { "Member", 1 },
+  UnitGUID = {}, UnitLevel = {}, UnitClassification = {}, UnitIsPlayer = {}, UnitIsUnit = {},
+  UnitExists = {}, UnitXP = {}, UnitXPMax = {}, UnitAffectingCombat = {}, UnitIsDeadOrGhost = {},
+  UnitOnTaxi = {}, UnitIsAFK = {}, UnitPlayerControlled = {}, UnitIsTapDenied = {},
+  UnitInParty = {}, UnitInRaid = {}, UnitIsVisible = {}, CheckInteractDistance = {},
+  GetNormalizedRealmName = {}, IsInGroup = {}, IsInRaid = {}, IsInGuild = {},
+}
+function Stub.SecretMode(on, opts)
+  local env = Stub.env or _G
+  if not on then
+    for name, s in pairs(Stub.secretSaved or {}) do env[name] = s.v end
+    Stub.secretSaved = nil
+    return
+  end
+  opts = opts or {}
+  Stub.SecretMode(false)
+  local saved, keep = {}, opts.keep or {}
+  for name, tail in pairs(Stub.SECRET_APIS) do
+    if not keep[name] then
+      saved[name] = { v = rawget(env, name) }
+      env[name] = function()
+        local out = { Stub.Secret() }
+        for i = 1, #tail do out[i + 1] = opts.plainTail and tail[i] or Stub.Secret() end
+        return unpack(out, 1, #tail + 1)
+      end
+    end
+  end
+  if not keep.C_Map then
+    saved.C_Map = { v = rawget(env, "C_Map") }
+    env.C_Map = { GetBestMapForUnit = function() return Stub.Secret() end }
+  end
+  Stub.secretSaved = saved
+end
+
 function Stub.Install(env)
   env = env or _G
+  -- a suite that died in secret mode must not leave the next one secret
+  if Stub.secretSaved then Stub.SecretMode(false) end
   env.issecretvalue = function(v) return v ~= nil and Stub.secrets[v] == true end
   R = newRecorder()
   Stub.R = R
@@ -620,6 +696,37 @@ function Stub.Install(env)
   }
   env.SlashCmdList = {}
 
+  --[[ The chat windows' message filters (ChatFrame_AddMessageEventFilter).
+       Stub.ChatShows(event, ...) runs them as a chat window does before it
+       prints a line: false = a filter kept the line out. A real client runs
+       them once per chat window, in no order relative to other frames'
+       OnEvent -- a test can call it before or after Stub.Fire. ]]
+  Stub.chatFilters = {}
+  env.ChatFrame_AddMessageEventFilter = function(event, fn)
+    Stub.chatFilters[event] = Stub.chatFilters[event] or {}
+    table.insert(Stub.chatFilters[event], fn)
+  end
+  -- the bounce of a whisper to nobody (GlobalStrings, enUS)
+  env.ERR_CHAT_PLAYER_NOT_FOUND_S = "No player named '%s' is currently playing."
+  -- the player's own chat lines; recorded, and hookable as in game
+  env.SendChatMessage = function(msg, chatType, lang, target) rec("SendChatMessage", msg, chatType, lang, target) end
+  --[[ Opening the chat box with a line in it (Social's Whisper button). It
+       sends nothing -- the player presses Enter -- so it only records the
+       text it was opened with (Stub.chatOpened). ]]
+  Stub.chatOpened = nil
+  env.ChatFrame_OpenChat = function(text, chatFrame) Stub.chatOpened = text; rec("ChatFrame_OpenChat", text) end
+  env.hooksecurefunc = function(a, b, c)
+    local tbl, name, fn = env, a, b
+    if type(a) == "table" then tbl, name, fn = a, b, c end
+    local orig = tbl[name]
+    if type(orig) ~= "function" then error("hooksecurefunc: no function " .. tostring(name), 2) end
+    tbl[name] = function(...)
+      local out = { orig(...) }
+      fn(...)
+      return unpack(out)
+    end
+  end
+
   --[[ SOUNDKIT: the client's own table of named sound constants.
 
        Client/FX/Sounds.lua looks names up here rather than hardcoding numeric
@@ -665,8 +772,11 @@ function Stub.Install(env)
   -- unit / world queries used by the duel gate
   env.IsResting             = function() return Stub.resting == true end
   env.UnitExists            = function(u) return Stub.units and Stub.units[u] ~= nil end
-  env.UnitName              = function(u) local x = Stub.units and Stub.units[u]; return x and x.name end
+  -- second value: a realm elsewhere, a LAST name on Forever (`last` on the unit)
+  env.UnitName              = function(u) local x = Stub.units and Stub.units[u]; return x and x.name, x and x.last end
   env.UnitClass             = function(u) local x = Stub.units and Stub.units[u]; return x and x.class, x and x.class end
+  -- "Alliance" / "Horde" (`faction` on the unit), and the localised name beside it
+  env.UnitFactionGroup      = function(u) local x = Stub.units and Stub.units[u]; return x and x.faction, x and x.faction end
   env.UnitIsPlayer          = function(u) local x = Stub.units and Stub.units[u]; return x and x.isPlayer end
   env.UnitIsTapDenied       = function(u) local x = Stub.units and Stub.units[u]; return x and x.tapDenied or false end
   env.UnitIsDeadOrGhost     = function(u) local x = Stub.units and Stub.units[u]; return x and x.dead end
@@ -762,5 +872,13 @@ function Stub.Count(what)
 end
 
 function Stub.Reset() R = newRecorder(); Stub.R = R end
+
+--- Would a chat window print this line? (see Stub.chatFilters)
+function Stub.ChatShows(event, ...)
+  for _, fn in ipairs(Stub.chatFilters and Stub.chatFilters[event] or {}) do
+    if fn(Stub.env and Stub.env.DEFAULT_CHAT_FRAME, event, ...) then return false end
+  end
+  return true
+end
 
 return Stub

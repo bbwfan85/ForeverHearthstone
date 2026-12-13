@@ -144,7 +144,11 @@ function Transport:Start()
        (docs/07). Nothing here needs it; the note is for whoever edits next. ]]
   f:SetScript("OnEvent", function(_, event, prefix, text, channel, sender)
     if event ~= "CHAT_MSG_ADDON" then return end
-    if prefix ~= Transport.PREFIX then return end
+    if ns.Plain(prefix) ~= Transport.PREFIX then return end
+    --[[ An event payload can be SECRET like any unit read (Client/Secrets.lua);
+         a line whose text or sender cannot be read is no line at all. ]]
+    text, sender = ns.Plain(text), ns.Plain(sender)
+    if type(text) ~= "string" or type(sender) ~= "string" then return end
     self:OnReceive(text, sender)
   end)
 
@@ -279,8 +283,8 @@ end
 local function normalizedName(name)
   name=tostring(name or ""):lower():gsub("%s","")
   if not name:find("-",1,true) then
-    local realm=GetNormalizedRealmName and GetNormalizedRealmName()
-    if realm and realm~="" then name=name.."-"..realm:lower():gsub("%s","") end
+    local realm=GetNormalizedRealmName and ns.Plain(GetNormalizedRealmName())
+    if type(realm)=="string" and realm~="" then name=name.."-"..realm:lower():gsub("%s","") end
   end
   return name
 end
@@ -343,7 +347,7 @@ end
      the same honour system the rest of the duel runs on. ]]
 Transport.DUEL_RANGE_YARDS = 11
 
--- a secret answer (inside instances) reads as no answer -- ns.Plain, Rewards.lua
+-- a secret answer (anywhere) reads as no answer -- ns.Plain, Client/Secrets.lua
 local function plain(v)
   if ns.Plain then return ns.Plain(v) end
   return v
@@ -351,7 +355,7 @@ end
 
 function Transport.InRange(unit)
   unit = unit or "target"
-  if not UnitExists(unit) then return false, "target a player standing next to you first, or /fh duel Name" end
+  if not plain(UnitExists(unit)) then return false, "target a player standing next to you first, or /fh duel Name" end
   --[[ A SECRET answer (inside instances) is no answer: only a plain false
        refuses. Treating secret as "no" made two players standing together in
        a dungeon unable to duel at all. ]]
@@ -370,7 +374,7 @@ function Transport.InRange(unit)
   if UnitDistanceSquared then
     local d2, valid = UnitDistanceSquared(unit)
     d2, valid = plain(d2), plain(valid)
-    if valid and d2 then
+    if valid and type(d2) == "number" then
       local r = Transport.DUEL_RANGE_YARDS
       if d2 <= r * r then return true end
       return false, "too far away to sit down together"

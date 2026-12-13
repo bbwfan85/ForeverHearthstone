@@ -251,3 +251,32 @@ Two caveats, both flagged rather than solved:
   generated cards (data + existing ops). To be confirmed by the keyword audit.
 * **The 6 nerfed cards and Adrenaline Rush** are the only fidelity cost, and
   only under option A.
+
+---
+
+## 2026-12-13: Naxxramas cards can be crafted
+
+The owner's call: bad luck, or one missing card, must never block a deck. At
+the pinned patch an adventure's cards could be neither crafted nor
+disenchanted, so the imported data carries no `dustHS` for the NAXX set and
+`Collection:Craft` refused every Naxx card (with the wrong reason: "Basic
+cards are granted"). Every collectible Naxx card now crafts and disenchants
+at Hearthstone's standard prices by rarity, the ones Blizzard used once
+adventures left Standard and the same values Classic and GvG already carry:
+
+| Rarity | Craft | Disenchant | Golden disenchant |
+|---|---|---|---|
+| Common | 40 | 5 | 50 |
+| Rare | 100 | 20 | 100 |
+| Epic | 400 | 100 | 400 |
+| Legendary | 1600 | 400 | 1600 |
+
+* The table is `Collection.SET_DUST` in `Client/Collection.lua`, not an edit
+  to the generated `Data/PrintedCards.lua`, which a re-import would lose.
+* Goldens stay drop-only; class, max-copy and Basic rules are unchanged.
+* Level-granted Naxx class copies cannot be disenchanted, exactly as granted
+  Classic copies cannot (`Collection:CanDisenchant`, the LATE band).
+* A surplus Naxx copy from a pack now dusts at its rarity's value as it
+  opens; before, it fell back to the Basic 5 dust whatever its rarity.
+* Only a Basic card is still told "Basic cards are granted, not crafted";
+  any other uncraftable card (promo, reward) says it cannot be crafted.

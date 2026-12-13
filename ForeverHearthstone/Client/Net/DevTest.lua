@@ -23,7 +23,8 @@ function Dev:Pair(peer,code)
   self.peer,self.code,self.age,self.trace=peer,code,0,{}
   self.lastPair,self.lastMove=nil,nil
   local name,realm=UnitName('player')
-  realm=realm or (GetNormalizedRealmName and GetNormalizedRealmName())
+  name,realm=ns.Plain(name),ns.Plain(realm)   -- secrets read as missing (Client/Secrets.lua)
+  realm=realm or (GetNormalizedRealmName and ns.Plain(GetNormalizedRealmName()))
   if not name or not realm then self:Stop(); return false,'Player name/realm API unavailable' end
   name=name..'-'..realm
   self.transport=ns.Transport.New({onMessage=function(raw) self.session:Receive(raw) end,
@@ -38,6 +39,8 @@ function Dev:Pair(peer,code)
     onEvent=function(event) self:Note('EVENT '..event) end})
   self.frame=CreateFrame('Frame'); self.frame:RegisterEvent('CHAT_MSG_ADDON')
   self.frame:SetScript('OnEvent',function(_,_,prefix,raw,channel,sender)
+    prefix,raw,channel,sender=ns.Plain(prefix),ns.Plain(raw),ns.Plain(channel),ns.Plain(sender)
+    if type(raw)~='string' or type(sender)~='string' then return end
     if prefix~=self.PREFIX or channel~='WHISPER' or not ns.Transport.SameName(sender,self.peer) then return end
     if raw=='PAIR:'..self.code then
       self.transport:Put('ACK:'..self.code)

@@ -61,31 +61,46 @@ local WORTHLESS_TYPE = {
 
 -- ========================================================= eligibility
 
+--[[ A KILL IS READ AS PLAIN DATA OR NOT AT ALL. Client/Rewards builds the kill
+     from unit reads, and any of those can be a SECRET (Client/Secrets.lua).
+     Rewards unwraps them, but this is where a missed one did the damage --
+     `WORTHLESS_TYPE[secret]` threw on every kill -- so the rules read each
+     field through these too: a secret, or the wrong type, is "not known". ]]
+local function plainString(v)
+  v = ns.Plain(v)
+  return type(v) == "string" and v or nil
+end
+local function plainNumber(v)
+  v = ns.Plain(v)
+  return type(v) == "number" and v or nil
+end
+
 --[[ Is this kill worth rolling for at all? Returns false plus the reason, and
      the reason is kept because `/fh drops` prints it -- "why did that not drop"
      is the first question anyone asks about a 1% rate. ]]
 function Drops.Eligible(kill)
   kill = kill or {}
-  if kill.kind == "critter" or WORTHLESS_TYPE[kill.creatureType or ""]
-     or kill.classification == "minus" or kill.classification == "trivial" then
+  local kind, classification = plainString(kill.kind), plainString(kill.classification)
+  if kind == "critter" or WORTHLESS_TYPE[plainString(kill.creatureType) or ""]
+     or classification == "minus" or classification == "trivial" then
     return false, "critters and summons are worth nothing"
   end
-  if kill.summoned then return false, "summons are worth nothing" end
+  if ns.Plain(kill.summoned) then return false, "summons are worth nothing" end
 
-  local level = kill.playerLevel or 1
+  local level = plainNumber(kill.playerLevel) or 1
   if level >= Drops.MAX_LEVEL then
     --[[ At max level nothing grants XP, so the gate has to become something
          else or the endgame stops dropping entirely. Mob level is the closest
          equivalent rule and needs no arithmetic. ]]
     -- a skull ("??", level -1) is always high enough
-    local mobLevel = kill.mobLevel or 0
-    if mobLevel >= 0 and mobLevel < Drops.ENDGAME_MIN_MOB_LEVEL and kill.kind ~= "boss" then
+    local mobLevel = plainNumber(kill.mobLevel) or 0
+    if mobLevel >= 0 and mobLevel < Drops.ENDGAME_MIN_MOB_LEVEL and kind ~= "boss" then
       return false, "that was too low level to be worth anything at 60"
     end
     return true
   end
 
-  if not kill.grantsXP then
+  if not ns.Plain(kill.grantsXP) then
     return false, "grey mobs give no XP, so they give no packs"
   end
   return true
@@ -99,8 +114,8 @@ function Drops.Roll(kill, rng)
   local ok = Drops.Eligible(kill)
   if not ok then return nil end
 
-  local rate = Drops.RATES[kill.kind or "normal"] or 0
-  if kill.guaranteed then rate = 100 end
+  local rate = Drops.RATES[plainString(kill.kind) or "normal"] or 0
+  if ns.Plain(kill.guaranteed) then rate = 100 end
   if rate <= 0 then return nil end
   if ns.Packs.Roll(rng, 1000) > rate * 10 then return nil end
 
@@ -108,6 +123,7 @@ function Drops.Roll(kill, rng)
 end
 
 function Drops.RaceFor(creatureType)
+  creatureType = plainString(creatureType)   -- a table key: never a secret
   if not creatureType then return nil end
   return Drops.RACE_BY_CREATURE_TYPE[creatureType]
 end
@@ -223,7 +239,7 @@ end
 function Drops.AfterKill(kill, dry, reward)
   if reward then return 0 end
   if not kill or kill.kind == "boss" or not Drops.Eligible(kill) then return dry or 0 end
-  return (dry or 0) + (Drops.RATES[kill.kind or "normal"] or 0)
+  return (dry or 0) + (Drops.RATES[plainString(kill.kind) or "normal"] or 0)
 end
 
 return Drops

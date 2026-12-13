@@ -565,6 +565,124 @@ H.suite("presentation: opponent actions are shown one after another, and long ch
   end)
 end)
 
+--[[ "THE ENEMY IS TOO FAST." The opponent's presentation is capped lower than
+     your own, a queue behind it hurries it only gently, and a revealed Secret
+     is never hurried at all. Your own actions keep the speed they had. ]]
+H.suite("presentation: the opponent's actions are capped at a readable speed, yours are not", function(ns, H)
+  withAddon(ns, function(Main)
+    local S = Main.PresentationSpeed
+    H.eq(Main.FX_MAX_SPEED, 2.5, "your own long chains keep their old cap")
+    H.eq(S(10, 0, false), 2.5)
+    H.eq(S(1, 1, false), 1.5, "and your own queue speed-up is unchanged")
+    H.ok(Main.FOE_FX_MAX_SPEED >= 1.3 and Main.FOE_FX_MAX_SPEED <= 1.5, "the opponent's cap is 1.3-1.5x")
+    H.eq(S(10, 0, true), Main.FOE_FX_MAX_SPEED, "a long enemy chain is capped there")
+    H.eq(S(1, 1, true), 1 + Main.FOE_QUEUE_SPEEDUP, "one queued enemy action hurries it a little")
+    H.eq(S(1, 20, true), Main.FOE_FX_MAX_SPEED, "a long queue never past the cap")
+    H.eq(S(10, 3, false, true), 1, "a revealed Secret is never sped up")
+    H.eq(S(1, 0, true), 1, "and a short action is never slowed")
+
+    -- through the real board: a reveal plays at speed 1, and its card comes and goes
+    Main:StartPractice("MAGE", "WARRIOR")
+    local took = Main:RunPlans({ { sequence = "SecretReveal", opts = {
+      cardId = "EX1_130", side = "foe", at = 0, duration = ns.Director.REVEAL_SECONDS } } }, true)
+    H.eq(took, ns.Director.REVEAL_SECONDS, "the reveal is played at its own length")
+    Stub.Advance(0.6)
+    H.ok(Main.board.revealCard and Main.board.revealCard.frame:IsShown(), "its card is up")
+    Stub.Advance(1.2)
+    H.notOk(Main.board.revealCard.frame:IsShown(), "and gone once it has been read")
+  end)
+end)
+
+H.suite("presentation: a queue of opponent actions drains and always unlocks the board", function(ns, H)
+  withAddon(ns, function(Main)
+    Main:StartPractice("MAGE", "WARRIOR")
+    local board = Main.board
+    local ran, real = {}, Main.RunPlans
+    -- only the plans this test queues; the match's own (the rope) pass through
+    Main.RunPlans = function(self, plans, foe)
+      if not plans.name then return 0 end
+      ran[#ran + 1] = { name = plans.name, foe = foe }; return 1.0
+    end
+    Main.presentQueue, Main.presentBusy = {}, false
+    board:BeginPresentation()
+    for i = 1, 5 do Main:PresentRemote({ name = i }, true, true) end
+    H.eq(#ran, 1, "one at a time")
+    Stub.Advance(6)
+    H.eq(#ran, 5, "all five were shown")
+    for i = 1, 5 do H.eq(ran[i] and ran[i].name, i, "in the order they arrived") end
+    H.ok(ran[5] and ran[5].foe, "as the opponent's")
+    H.notOk(board.presentationLocked, "and the board is unlocked at the end")
+    H.notOk(Main.presentBusy); H.eq(#Main.presentQueue, 0)
+
+    -- a presentation that throws part-way: the rest is dropped, the board unlocks
+    ran = {}
+    Main.RunPlans = function(self, plans)
+      if not plans.name then return 0 end
+      ran[#ran + 1] = plans.name
+      if plans.name == 2 then error("boom") end
+      return 1.0
+    end
+    Main.guardErrorShown = true          -- keep the report out of the test output
+    board:BeginPresentation()
+    for i = 1, 4 do Main:PresentRemote({ name = i }, true, true) end
+    Stub.Advance(6)
+    H.notOk(board.presentationLocked, "an error never leaves the board locked")
+    H.notOk(Main.presentBusy); H.eq(#Main.presentQueue, 0, "and nothing is stranded in the queue")
+    Main.RunPlans = real
+  end)
+end)
+
+--[[ THE BOT PLAYS AT A PLAYER'S PACE: a pause before its first move, at
+     least AI_STEP_MIN between moves, and a pause before it ends its turn --
+     which now goes through the same animated wrapper as every other move. ]]
+H.suite("pacing: the practice bot takes a player's time over its turn", function(ns, H)
+  withAddon(ns, function(Main)
+    H.ok(Main.AI_STEP_MIN >= 0.9 and Main.AI_STEP_MIN <= 1.1, "a move with nothing to watch takes about a second")
+    H.ok(Main.AI_STEP_BEAT >= 0.5, "and there is a breath after one that had an animation")
+    H.ok(Main.AI_TURN_START_SECONDS >= 0.5 and Main.AI_TURN_END_SECONDS >= 0.9, "it thinks before its first move and before ending")
+    local realRandom = math.random
+    math.random = function(a, b) if a == 1 and b == 2 then return 1 end return realRandom(a, b) end
+    Main:StartPractice("MAGE", "WARRIOR")
+    math.random = realRandom
+    local moves, real = {}, Main.Animated
+    Main.Animated = function(self, game, player, apply)
+      local f = real(self, game, player, apply)
+      return function(action)
+        if player ~= 1 then moves[#moves + 1] = { t = GetTime(), kind = action.kind } end
+        return f(action)
+      end
+    end
+    Main:OnIntent({ kind = "CONFIRM_MULLIGAN" })
+    local turns = 0
+    for _ = 1, 4000 do
+      if Main.game.over or turns >= 4 then break end
+      if Main.game.activePlayer == 1 and not Main.aiRunning and not Main.board.presentationLocked then
+        turns = turns + 1
+        moves[#moves + 1] = { t = GetTime(), kind = "YOU_END" }
+        Main:OnIntent({ kind = "END_TURN" })
+      end
+      Stub.Advance(0.1)
+    end
+    Main.Animated = real
+    H.ok(turns >= 3, "several bot turns were played")
+    local ends, steps = 0, 0
+    for i = 2, #moves do
+      local gap = moves[i].t - moves[i - 1].t
+      if moves[i - 1].kind == "YOU_END" then
+        H.ok(gap >= Main.AI_TURN_START_SECONDS - 1e-6, ("it thinks before its first move (%.2fs)"):format(gap))
+      elseif moves[i].kind == "END_TURN" then
+        ends = ends + 1
+        H.ok(gap >= Main.AI_TURN_END_SECONDS - 1e-6, ("and before ending its turn (%.2fs)"):format(gap))
+      elseif moves[i].kind ~= "YOU_END" then
+        steps = steps + 1
+        H.ok(gap >= Main.AI_STEP_MIN - 1e-6, ("a move comes at least AI_STEP_MIN after the last (%.2fs)"):format(gap))
+      end
+    end
+    H.ok(ends >= 3, "the bot's End Turn goes through the animated wrapper")
+    H.notOk(Main.board.presentationLocked, "and nothing was left locked")
+  end)
+end)
+
 H.suite("table: a secret position in an instance is not leaving the table",function(ns,H)
   withAddon(ns,function(Main)
     local peer,pump=liveDuel(ns,Main)

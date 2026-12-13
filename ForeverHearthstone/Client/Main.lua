@@ -55,7 +55,8 @@ Main.CLASS_FOR_WOW = {
 
 function Main:PlayerClass()
   local _, class = UnitClass("player")
-  if not class then return "MAGE" end
+  class = ns.Plain(class)   -- a secret class (Client/Secrets.lua) is no class
+  if type(class) ~= "string" then return "MAGE" end
   class = class:upper()
   class = Main.CLASS_FOR_WOW[class] or class
   for _, known in ipairs(ns.CLASSES) do
@@ -348,9 +349,23 @@ end
      The whole thing is driven by C_Timer.After chained to itself rather than by
      an OnUpdate, because the natural unit here is "and then, a moment later",
      not "every frame". ]]
-Main.AI_STEP_MIN = 0.55        -- an action with nothing to watch still takes time
-Main.AI_STEP_BEAT = 0.25       -- a breath after the animation, before the next
-Main.AI_TURN_END_SECONDS = 0.6
+--[[ THE NUMBERS ARE A PLAYER'S, NOT A MACHINE'S. Players reported the bot's
+     turn as "too fast, hard to follow": 0.55s for an action with nothing to
+     watch and a quarter-second breath after one that had something read as a
+     blur. Hearthstone's opponent takes about a second per move, pauses before
+     the first and before ending the turn, and so does this one now.
+
+       AI_STEP_MIN        floor for an action with no visual    (was 0.55)
+       AI_STEP_BEAT       breath after an animation finishes    (was 0.25)
+       AI_TURN_START_SECONDS  "thinking" before the first move  (new)
+       AI_TURN_END_SECONDS    "thinking" before End Turn        (was 0.6)
+
+     None of these is a rules number: the bot's moves are the same, only the
+     wait between them changed. ]]
+Main.AI_STEP_MIN = 1.0
+Main.AI_STEP_BEAT = 0.6
+Main.AI_TURN_START_SECONDS = 0.9
+Main.AI_TURN_END_SECONDS = 1.0
 
 function Main:RunOpponentIfNeeded()
   --[[ Only in practice. In a duel the opponent is a person, and running the AI
@@ -365,7 +380,8 @@ function Main:RunOpponentIfNeeded()
   if self.aiRunning then return end
   self.aiRunning = true
   self.aiBlocked = {}
-  self:StepOpponent()
+  -- a moment to "think" before the first move, as a player looks at the board
+  self:AfterDelay(Main.AI_TURN_START_SECONDS, function() self:StepOpponent() end)
 end
 
 --[[ THE BOT THINKS WITHOUT FREEZING THE GAME.
@@ -538,12 +554,42 @@ function Main:StepOpponentUnsafe()
       if game and game.over then self:AnnounceResult() end
       return
     end
+    self:BotEndTurn(game, game.activePlayer)
+  end)
+end
+
+--[[ THE BOT ENDS ITS TURN THROUGH THE SAME WRAPPER AS EVERY OTHER MOVE, so
+     what happens at the end of its turn and the start of yours -- Ragnaros
+     firing, an Imp-losion of start-of-turn triggers, your Redemption catching
+     a minion its end-of-turn effect killed -- is planned and shown like
+     anything else. It used to call Game:EndTurn directly and all of that
+     happened between two redraws. If the board is still mid-animation it
+     waits and tries again; if the wrapper refuses for any other reason the
+     turn is ended directly, as before, so the bot can never hold the turn. ]]
+function Main:BotEndTurn(game, foe)
+  if self.game ~= game or game.over or game.activePlayer ~= foe then
+    self.aiRunning = false
+    if self.controller then self.controller:Changed() end
+    if game.over then self:AnnounceResult() end
+    return
+  end
+  -- nobody is watching: wait, as every other bot step does
+  if self:PracticePaused() then
+    self:AfterDelay(0.5, function() self:BotEndTurn(game, foe) end)
+    return
+  end
+  local ok, why = self:Animated(game, foe, function(a) return ns.Actions.Run(game, foe, a) end)({ kind = "END_TURN" })
+  if not ok and why == "animation in progress" then
+    self:AfterDelay(0.2, function() self:BotEndTurn(game, foe) end)
+    return
+  end
+  if not ok and not game.over and game.activePlayer == foe then
     game:EndTurn()
     game.bus:Drain()
-    self.aiRunning = false
-    self.controller:Changed()
-    if game.over then self:AnnounceResult() end
-  end)
+  end
+  self.aiRunning = false
+  self.controller:Changed()
+  if game.over then self:AnnounceResult() end
 end
 
 --[[ Whoever is that player's hero right now -- a replaced hero (Lord
@@ -842,7 +888,7 @@ function Main:PracticePaused()
   -- "shown", and the bot played on to nobody
   if not (self.board and self.board.frame:IsVisible()) then return true end
   local afk = rawget(_G, "UnitIsAFK")
-  return afk and afk("player") and true or false
+  return afk and ns.Plain(afk("player")) and true or false
 end
 
 function Main:ClockHalted()
@@ -910,19 +956,51 @@ end
      is sped up to fit, up to FX_MAX_SPEED; a queue of opponent actions
      waiting behind it speeds things up too (Main:PresentRemote). Returns the
      WALL-CLOCK duration. ]]
+--[[ ...BUT NOT THE OPPONENT'S. Your own chain you caused and know; theirs you
+     are reading for the first time, and at 2.5x a human opponent's burst turn
+     (or the bot's) was the "too fast, hard to follow" report. So `foe`
+     presentations are capped at FOE_FX_MAX_SPEED and a queue behind them
+     speeds them up gently, FOE_QUEUE_SPEEDUP per waiting action. A revealed
+     Secret is never sped up at all (REVEAL_MAX_SPEED): it is the one thing in
+     the action that has to be read, by both players. Presentation only:
+     lockstep order is the engine's, so none of this can desync a duel.
+
+       FX_COMFORT          2.6   (unchanged)
+       FX_MAX_SPEED        2.5   your own actions (unchanged)
+       QUEUE_SPEEDUP       0.5   your own (unchanged)
+       FOE_FX_MAX_SPEED    1.4   the opponent's          (was 2.5)
+       FOE_QUEUE_SPEEDUP   0.15  per queued foe action   (was 0.5)
+       REVEAL_MAX_SPEED    1.0   any plan with a Secret reveal (new) ]]
 Main.FX_COMFORT, Main.FX_MAX_SPEED = 2.6, 2.5
-function Main:RunPlans(plans)
+Main.QUEUE_SPEEDUP = 0.5
+Main.FOE_FX_MAX_SPEED, Main.FOE_QUEUE_SPEEDUP = 1.4, 0.15
+Main.REVEAL_MAX_SPEED = 1.0
+function Main.PresentationSpeed(longest, queued, foe, revealing)
+  local per = foe and Main.FOE_QUEUE_SPEEDUP or Main.QUEUE_SPEEDUP
+  local speed = math.max(1, longest / Main.FX_COMFORT, 1 + per * (queued or 0))
+  speed = math.min(foe and Main.FOE_FX_MAX_SPEED or Main.FX_MAX_SPEED, speed)
+  if revealing then speed = math.min(Main.REVEAL_MAX_SPEED, speed) end
+  return speed
+end
+function Main:RunPlans(plans, foe)
   if not plans or #plans == 0 then return 0 end
   local stage = self.board and self.board:Stage() or nil
   local longest = 0
   local timelines = {}
+  local revealing = false
+  for _, plan in ipairs(plans) do
+    if plan.sequence == "SecretReveal" then revealing = true end
+  end
   ns.Director.Run(plans, stage, function(tl)
     if tl.duration and tl.duration > longest then longest = tl.duration end
     timelines[#timelines + 1] = tl
   end)
   local queued = self.presentQueue and #self.presentQueue or 0
-  local speed = math.max(1, longest / Main.FX_COMFORT, 1 + 0.5 * queued)
-  speed = math.min(Main.FX_MAX_SPEED, speed)
+  local speed = Main.PresentationSpeed(longest, queued, foe, revealing)
+  --[[ What the board draws for these timelines by itself -- a projectile's
+       flight, a splat, a knock-back -- runs at the same speed, so a sped-up
+       action's Fireball still lands on the beat its numbers do (docs/53). ]]
+  if self.board then self.board.fxSpeed = speed end
   for _, tl in ipairs(timelines) do
     tl.speed = speed
     self:RunTimeline(tl)
@@ -934,26 +1012,173 @@ end
      game the moment they arrive (lockstep order is the engine's), but each is
      SHOWN only after the previous one has finished, so a fast opponent's turn
      plays as a sequence rather than a pile-up. ]]
-function Main:PresentRemote(plans, locking)
+--[[ `foe`: the action was the opponent's (RunPlans' speed cap). `flight`: the
+     card to lift out of their hand, { handIndex, cardId } -- lifted when its
+     turn in the queue COMES, not when it arrived. Lifting it on arrival
+     replaced the flying card of the action still being shown, so a quick
+     opponent's second card cut the first one off mid-air.
+
+     THE LOCK ALWAYS COMES OFF. The queue drains in a timer callback; an error
+     there used to leave the board locked and the rest of the queue stranded.
+     A presentation that throws now drops the rest of the queue (it is
+     cosmetic: the snapshot already holds the outcome) and unlocks. ]]
+function Main:PresentRemote(plans, locking, foe, flight)
   self.presentQueue = self.presentQueue or {}
   if self.presentBusy then
-    self.presentQueue[#self.presentQueue + 1] = { plans = plans, locking = locking }
+    self.presentQueue[#self.presentQueue + 1] = { plans = plans, locking = locking, foe = foe, flight = flight }
     return
   end
-  local duration = self:RunPlans(plans)
+  local board = self.board
+  if flight and board then board:BeginPlayAnimation(flight.handIndex, flight.cardId) end
+  local duration = self:RunPlans(plans, foe)
   if not locking then return end
   self.presentBusy = true
-  local board = self.board
   self:AfterDelay(duration + 0.05, function()
     self.presentBusy = false
     local nextUp = table.remove(self.presentQueue, 1)
     if nextUp then
-      self:PresentRemote(nextUp.plans, nextUp.locking)
+      local fine = self:Guarded(function()
+        self:PresentRemote(nextUp.plans, nextUp.locking, nextUp.foe, nextUp.flight)
+      end)
+      if not fine then
+        self.presentQueue, self.presentBusy = {}, false
+        if board then board:EndPlayAnimation(); board:EndPresentation() end
+      end
     elseif board then
       board:EndPlayAnimation()
       board:EndPresentation()
     end
   end)
+end
+
+--[[ ============================================================ /fh fx
+
+     THE MOTION REEL (Client/FX/Reel.lua, docs/53). Every kind of moment the
+     match animates -- an attack, a kill, a trade, a weapon swing, a 1-drop, a
+     legendary, a Fireball, an area spell, a heal, a draw, a token, a buff, a
+     Divine Shield, a deathrattle, a Secret -- one after another on a practice
+     table, so Choreography.FEEL can be judged in a minute. `/fh fx kill`
+     plays one; `/fh fx stop` stops; `/fh fx list` names them.
+
+     Each scene is a throwaway sandbox game played through the ordinary
+     Animated wrapper, so it is exactly what a match would show -- and so every
+     lock it takes is released the way a match's are. Never over a match that
+     is still being played. ]]
+Main.REEL_LEAD, Main.REEL_GAP = 0.7, 0.9
+function Main:FXReel(arg)
+  local Reel = ns.FXReel
+  if not Reel then return end
+  if arg == "list" then
+    for _, line in ipairs(Reel.List and Reel.List() or { Reel.Names() }) do self:Print(line) end
+    return
+  end
+  if arg == "stop" then self.reelToken = nil; self:Print("motion reel stopped."); return end
+  if self.session and self.session.IsActive and self.session:IsActive() then
+    self:Print("finish your duel first -- the reel plays on a practice table."); return
+  end
+  if self.mode == "practice" and self.game and not self.game.over then
+    self:Print("finish or concede this match first -- the reel plays on a practice table."); return
+  end
+  local scenes = {}
+  --[[ `/fh fx sig` plays every signature recipe (docs/55), `/fh fx schools`
+       one scene per school's impact; a name, a card id or a card's name
+       plays that one. ]]
+  local group = (arg == "sig" or arg == "signatures") and "signatures" or (arg == "schools" and "schools") or nil
+  if group and Reel.Group then
+    for i, s in ipairs(Reel.Group(group)) do scenes[i] = s end
+  elseif arg and arg ~= "" then
+    local one = Reel.Find(arg)
+    if not one then self:Print("no scene '" .. arg .. "'. /fh fx list"); return end
+    scenes[1] = one
+  else
+    for i, s in ipairs(Reel.SCENES) do scenes[i] = s end
+  end
+  local token = {}
+  self.reelToken = token
+  local i = 0
+  local function nextScene()
+    if self.reelToken ~= token then return end
+    i = i + 1
+    local scene = scenes[i]
+    if not scene then
+      self.reelToken = nil
+      self:Print(#scenes > 1 and "motion reel done. /fh fx <name> plays one again: " .. Reel.Names(group or "motion")
+                 or "done. /fh fx " .. scenes[1].name .. " again, or /fh fx for all.")
+      return
+    end
+    local ok = self:Guarded(function() self:PlayReelScene(scene, nextScene, i, #scenes) end)
+    if not ok then self.reelToken = nil end
+  end
+  nextScene()
+end
+
+function Main:PlayReelScene(scene, done, n, of)
+  local game, player, action = ns.FXReel.Build(scene)
+  if not game then self:Print("could not set up '" .. scene.name .. "'"); return done() end
+  self:StopDirector()
+  self.running = {}
+  if self.fxFrame then self.fxFrame:SetScript("OnUpdate", nil) end
+  self.presentQueue, self.presentBusy = {}, false
+  if self.board then self.board:ResetMatch() end
+  self.game, self.mode = game, "fxreel"
+  self.aiRunning = false
+  self.director = ns.Director.New({ player = 1 })
+  self.controller = ns.Controller.New({
+    game = game, player = 1,
+    submit = function(a) return ns.Actions.Run(game, 1, a) end,
+    onChange = function(snap) if self.board then self.board:SetSnapshot(snap) end end,
+  })
+  if not self.board then
+    self.board = ns.Board.Create({
+      resolver = self.resolver,
+      onIntent = function(intent) self:OnIntent(intent) end,
+      onToggleMute = function() self:ToggleMute() end,
+      onRematch = function() self:Rematch() end,
+      onDeclineRematch = function() self:DeclineRematch() end,
+      onLeave = function() self:LeaveGame() end,
+      onClose = function() self:RequestDuelExit() end,
+      onConcede = function() self:ConfirmConcede() end,
+    })
+  end
+  self.board:SetBoardArt(4242)
+  self.board:PrefetchArt(self:MatchArtIds(game))
+  self.board:Show()
+  self.controller:Changed()
+  self:Print(("fx %d/%d  %s  |cff999999(%s)|r"):format(n or 1, of or 1, scene.label, scene.name))
+  -- the table first, then the moment, then a breath before the next
+  self:AfterDelay(Main.REEL_LEAD, function()
+    self:Guarded(function()
+      self:Animated(game, player, function(a) return ns.Actions.Run(game, player, a) end)(action)
+      self.controller:Changed()
+    end)
+    self:AfterDelay((self.lastShown or 0) + Main.REEL_GAP, done)
+  end)
+end
+
+--[[ A revealed Secret goes into the history like a played card, after the
+     action that set it off, with its real card on either side. ]]
+function Main:AddRevealHistory(plans)
+  if not (self.board and plans and plans.reveals) then return end
+  for _, r in ipairs(plans.reveals) do
+    local name = ns.PrintedCards and ns.PrintedCards[r.cardId] and ns.PrintedCards[r.cardId].name or "Secret"
+    self.board:AddHistory(r.cardId, (r.mine and "You: " or "Enemy: ") .. "secret revealed -- " .. name,
+      not r.mine, { kind = "SECRET_REVEALED" })
+  end
+end
+
+--[[ WHICH ACTIONS HOLD THE BOARD while they are shown: an attack, a card, a
+     hero power -- and a turn ending while a signature turn trigger is on the
+     table (Ragnaros, the Doomsayer: Signature.HoldsTurn, docs/55), so its
+     fireball or its wipe plays on the board it happened to before the next
+     turn draws over it. Presentation only: the engine has already applied it. ]]
+function Main:PresentsAction(game, action)
+  local kind = action and action.kind
+  if kind == "ATTACK" or kind == "PLAY_CARD" or kind == "HERO_POWER" then return true end
+  if kind == "END_TURN" and ns.Signature and ns.Signature.HoldsTurn and game
+     and not (game.AwaitingMulligan and game:AwaitingMulligan()) then
+    return ns.Signature.HoldsTurn(game)
+  end
+  return false
 end
 
 --[[ Wrap a submit function so that every action it accepts is also ANIMATED.
@@ -976,7 +1201,7 @@ function Main:Animated(game, player, apply)
       flying = self.board:BeginPlayAnimation(action.handIndex,
         player ~= self.controller.me and before and before.playedCardId or nil)
     end
-    local presenting = self.board and (action.kind == "ATTACK" or action.kind == "PLAY_CARD" or action.kind == "HERO_POWER")
+    local presenting = self.board and self:PresentsAction(game, action)
     if presenting then self.board:BeginPresentation() end
     --[[ Guarded: an error in the rules or the presentation used to leave the
          board locked for good -- every click refused, and the rope's End Turn
@@ -998,7 +1223,9 @@ function Main:Animated(game, player, apply)
         self.board:AddHistory(cardId, (player == self.controller.me and "You: " or "Enemy: ") .. action.kind:lower():gsub("_", " "), player ~= self.controller.me, action, before, ns.Director.Outcomes(self.game or game, before))
       end
       if ok and self.director then
-        self.lastShown = self:RunPlans(self.director:Plan(game, player, action, before))
+        local plans = self.director:Plan(game, player, action, before)
+        self:AddRevealHistory(plans)
+        self.lastShown = self:RunPlans(plans, player ~= self.controller.me)
       end
     end)
     --[[ Put the flying copy away once its animation has had its time. A copy
@@ -1086,6 +1313,15 @@ function Main:EnsureTransport()
     onMessage = function(raw, sender, fromStranger)
       -- Privacy applies to a previous opponent too, not just strangers.
       local incoming = ns.Protocol.Decode(raw)
+      --[[ A challenge from the other faction is dropped in silence -- no
+           pop-up, no decline -- like any refused challenge. Not the answer to
+           our own (an OFFERED session's peer): Session's HELLO handler calls
+           that off and says why. ]]
+      if incoming and incoming.kind == ns.Protocol.KIND.HELLO
+         and (fromStranger or not (self.session and self.session.state == ns.Session.STATE.OFFERED))
+         and not self:FactionCheck(sender, incoming[6], nil, incoming[18]) then
+        return
+      end
       if incoming and incoming.kind == ns.Protocol.KIND.HELLO
          and not (self.session and (self.session:IsActive() or self.session.state == ns.Session.STATE.OFFERED))
          and not self.autoAccept and not self.pendingAutoAccept
@@ -1153,7 +1389,8 @@ function Main:EnsureTransport()
         local unit = self:FindPlayerUnit(sender)
         if not unit then
           local byGuid = self:FindPlayerUnit(nil, message[6])
-          if byGuid and sameFirstName(ns.Plain(UnitName(byGuid)), sender) then unit = byGuid end
+          -- (UnitName(...)): its second value is a realm, never the fallback
+          if byGuid and sameFirstName(ns.Plain((UnitName(byGuid))), sender) then unit = byGuid end
         end
         if unit and not ns.Transport.InRange(unit) then return end
         self:NewSession(sender)
@@ -1174,7 +1411,7 @@ end
      unpredictable and is not part of the simulation. ]]
 --- A character's vault is keyed to the character, so it cannot be copied onto another.
 function Main.VaultSalt()
-  return "character|" .. tostring(UnitGUID and UnitGUID("player") or "")
+  return "character|" .. tostring(UnitGUID and ns.Plain(UnitGUID("player")) or "")
 end
 
 function Main:NewSession(peerName)
@@ -1182,11 +1419,11 @@ function Main:NewSession(peerName)
   local record = self:Record()
   local ladder = self:Ladder()
   local session = ns.Session.New({
-    name  = UnitName("player"),
+    name  = ns.Plain((UnitName("player"))),
     wins = record.wins, losses = record.losses,
     rank = ladder.rank, legend = ladder.legend,
-    level = UnitLevel("player"), guid = UnitGUID("player"),
-    class = class,
+    level = ns.Plain(UnitLevel("player")), guid = ns.Plain(UnitGUID("player")),
+    class = class, faction = self:FactionOf("player"),
     getPosition = function() return self:WorldPosition() end,
     deck  = nil, -- selected by each player after acceptance
     nonce = ("%d-%d"):format(math.floor(GetTime() * 1000), math.random(1, 1000000)),
@@ -1198,10 +1435,14 @@ function Main:NewSession(peerName)
     onBeforeAction = function(player, action)
       if self.game then
         self.pendingBefore = ns.Director.Before(self.game, player, action)
-        if self.board and (action.kind == "ATTACK" or action.kind == "PLAY_CARD" or action.kind == "HERO_POWER") then
+        self.pendingFlight = nil
+        if self.board and self:PresentsAction(self.game, action) then
           if action.kind == "PLAY_CARD" then
-            self.board:BeginPlayAnimation(action.handIndex,
-              player ~= self.controller.me and self.pendingBefore.playedCardId or nil)
+            local flight = { handIndex = action.handIndex,
+              cardId = player ~= self.controller.me and self.pendingBefore.playedCardId or nil }
+            -- still showing an earlier action: lift it when its turn comes (PresentRemote)
+            if self.presentBusy then self.pendingFlight = flight
+            else self.board:BeginPlayAnimation(flight.handIndex, flight.cardId) end
           end
           self.board:BeginPresentation()
         end
@@ -1218,18 +1459,20 @@ function Main:NewSession(peerName)
         self.board:AddHistory(cardId, (player == self.controller.me and "You: " or "Enemy: ") .. action.kind:lower():gsub("_", " "), player ~= self.controller.me, action, before, self.game and ns.Director.Outcomes(self.game, before))
       end
       if self.director then
-        self:PresentRemote(self.director:Plan(self.game, player, action, self.pendingBefore),
-                           self.board and self.board.presentationLocked)
+        local plans = self.director:Plan(self.game, player, action, self.pendingBefore)
+        self:AddRevealHistory(plans)
+        self:PresentRemote(plans, self.board and self.board.presentationLocked,
+                           player ~= self.controller.me, self.pendingFlight)
       end
       end)
-      self.pendingBefore = nil
+      self.pendingBefore, self.pendingFlight = nil, nil
       if not fine and self.board then
         self.board:EndPlayAnimation()
         self.board:EndPresentation()
       end
     end,
     onRejectedAction = function()
-      self.pendingBefore = nil
+      self.pendingBefore, self.pendingFlight = nil, nil
       if self.board then
         self.board:EndPlayAnimation()
         self.board:EndPresentation()
@@ -1254,7 +1497,7 @@ end
      to start because of it would be a far worse experience than one that starts
      with the starter deck and says so. ]]
 function Main:CurrentDeck(class)
-  if not class then local _, c = UnitClass("player"); class = c end
+  if not class then local _, c = UnitClass("player"); class = ns.Plain(c) end
   class = class or "MAGE"
   if self.collection then
     local deck, broken = self.collection:ActiveDeck()
@@ -1308,7 +1551,7 @@ function Main:FindPlayerUnit(name, guid)
   end
   for _, unit in ipairs(units) do
     -- ns.Plain: in instances another player's name can be secret (Rewards.lua)
-    if UnitExists(unit) and ns.Plain(UnitIsPlayer(unit)) then
+    if ns.Plain(UnitExists(unit)) and ns.Plain(UnitIsPlayer(unit)) then
       if guid and ns.Plain(UnitGUID(unit)) == guid then return unit end
       local n, realm = UnitName(unit)
       n, realm = ns.Plain(n), ns.Plain(realm)
@@ -1327,12 +1570,68 @@ end
 function Main:WorldPosition()
   if not UnitPosition then return nil end
   local ok, x, y, z, instance = pcall(UnitPosition,"player")
+  -- a secret coordinate is no position (Client/Secrets.lua)
+  x, y, z, instance = ns.Plain(x), ns.Plain(y), ns.Plain(z), ns.Plain(instance)
   if not ok or type(x)~="number" or type(y)~="number" or type(z)~="number" or type(instance)~="number" then return nil end
   for _,v in ipairs({x,y,z,instance}) do
-    if issecretvalue and issecretvalue(v) then return nil end
     if v ~= v or math.abs(v)>1e7 then return nil end
   end
   return {x=x,y=y,z=z,instance=instance}
+end
+
+--[[ THE SAME FACTION (the owner, 2026-12-13: "we shouldn't be noticing people
+     cross faction or allowing cross faction duels"). Beside NearEnough, the
+     other rule every duel path keeps. Two sources, either enough to refuse:
+       * a unit we hold for them (given, or FindPlayerUnit): UnitFactionGroup;
+       * what they claim (HELLO's field 18, Session.ReadFaction), or a GUID's
+         race when a menu or a chat name has only that.
+     Unknown on either side -- "Neutral", nil, a secret read -- refuses
+     nothing: the same honour-system default the proximity gate uses.
+     Checked in: Challenge (/fh duel, /fh duel Name, the menu entry, the
+     menu's Duel a Player, Social's Duel), Accept, Rematch, Rejoin and a
+     rejoin offer, and every incoming HELLO (EnsureTransport's onMessage, and
+     Session's HELLO handler behind it). ]]
+local function factionLetter(v)
+  if v == "Alliance" then return "A" elseif v == "Horde" then return "H" end
+  return nil
+end
+
+--- "A" / "H" for a unit, or nil when unknown (neutral, absent, secret).
+function Main:FactionOf(unit)
+  local fn = rawget(_G, "UnitFactionGroup")
+  if not (fn and unit) then return nil end
+  local ok, v = pcall(fn, unit)
+  if ok then v = ns.Plain(v) else v = nil end
+  return factionLetter(v)
+end
+
+--- "A" / "H" from a GUID's race (GetPlayerInfoByGUID), or nil.
+function Main:FactionOfGuid(guid)
+  if type(guid) ~= "string" or guid == "" or not ns.Social then return nil end
+  local ok, _, _, _, race = pcall(rawget(_G, "GetPlayerInfoByGUID"), guid)
+  race = ok and ns.Plain(race) or nil
+  return type(race) == "string" and ns.Social.RACE_FACTION[race] or nil
+end
+
+--[[ May we duel this player, as far as faction goes? `claimed` is their own
+     word ("A"/"H"), `unit` one we already hold. Returns true, or false and
+     the plain reason. ]]
+function Main:FactionCheck(name, guid, unit, claimed)
+  local mine = self:FactionOf("player")
+  if not mine then return true end
+  if guid == "" then guid = nil end
+  local theirs = unit and self:FactionOf(unit)
+  if not theirs and (name or guid) then
+    local found = self:FindPlayerUnit(name, guid)
+    theirs = found and self:FactionOf(found)
+  end
+  theirs = theirs or (not unit and self:FactionOfGuid(guid)) or nil
+  claimed = ns.Session and ns.Session.ReadFaction(claimed) or nil
+  if (theirs and theirs ~= mine) or (claimed and claimed ~= mine) then
+    return false, ("%s is on the other faction - duels are between players of the same faction.")
+      :format(tostring(name or "they"))
+  end
+  return true
 end
 
 --- Is `name` close enough to sit down with? Returns ok, the reason if not.
@@ -1370,7 +1669,7 @@ function Main:Challenge(name, unit, guid)
     self:Print(why)
     return false, why
   end
-  if unit and not (UnitExists(unit) and ns.Plain(UnitIsPlayer(unit))) then unit = nil end
+  if unit and not (ns.Plain(UnitExists(unit)) and ns.Plain(UnitIsPlayer(unit))) then unit = nil end
   if name and not unit then
     local near, why = self:NearEnough(name, guid)
     if not near then self:Print(why); return false, why end
@@ -1387,6 +1686,13 @@ function Main:Challenge(name, unit, guid)
     if not name then self:Print("no target"); return false, "no target" end
     -- a player from another realm is whispered as Name-Realm, or not at all
     if realm and realm ~= "" then name = name .. "-" .. realm end
+  end
+  -- the same faction (FactionCheck): their unit, or what their HELLO said
+  do
+    local s0 = self.session
+    local claimed = s0 and s0.peer.faction and ns.Transport.SameName(s0.peer.name, name) and s0.peer.faction or nil
+    local same, whyNot = self:FactionCheck(name, guid, unit, claimed)
+    if not same then self:Print(whyNot); return false, whyNot end
   end
   --[[ Challenging the player who is already challenging you is answering
        them. Starting a second challenge instead threw theirs away and, once
@@ -1433,7 +1739,7 @@ Main.QUIET_REFUSALS = { ["not your turn"] = true, ["nothing selected"] = true, [
      on the window, where chat behind it would not be seen. ]]
 function Main:DuelFromMenu()
   local hint = "Stand next to another player who has Forever Hearthstone, target them, then press Duel a Player.\n\nYou can also right-click their portrait and choose Challenge to Hearthstone."
-  local targeted = UnitExists and UnitExists("target") and ns.Plain(UnitIsPlayer("target"))
+  local targeted = UnitExists and ns.Plain(UnitExists("target")) and ns.Plain(UnitIsPlayer("target"))
                    and not (UnitIsUnit and ns.Plain(UnitIsUnit("target", "player")))
   local ok, why = false, nil
   if targeted then ok, why = self:Challenge() end
@@ -1458,6 +1764,11 @@ function Main:Accept()
   if self.session.state ~= ns.Session.STATE.INVITED then
     self:Print("There is no pending invitation to accept.")
     return false
+  end
+  do
+    local p = self.session.peer
+    local same, whyNot = self:FactionCheck(p.name, p.guid, nil, p.faction)
+    if not same then self:Print(whyNot); return false end
   end
   -- the one who answers must be beside the challenger too; the pop-up stays up
   local near, whyFar = self:NearEnough(self.session.peer.name)
@@ -1567,14 +1878,15 @@ function Main:IsFriendly(name, guid)
   local function try(fn, ...)
     if not fn then return false end
     local ok, v = pcall(fn, ...)
-    return ok and v and true or false
+    return ok and ns.Plain(v) and true or false   -- a secret answer is no
   end
   --[[ The GUID came in the challenge itself, so it is only their say-so. It is
        used only when WoW's own record of that GUID names the sender --
        otherwise copying a friend's GUID would walk straight past this. ]]
   if guid and guid ~= "" then
     local ok, _, _, _, _, _, gname = pcall(rawget(_G, "GetPlayerInfoByGUID") or function() end, guid)
-    if not (ok and gname and shortName(gname) == shortName(name)) then guid = nil end
+    gname = ok and ns.Plain(gname) or nil   -- a secret name vouches for nobody
+    if not (gname and shortName(gname) == shortName(name)) then guid = nil end
   end
   if guid and guid ~= "" then
     if C_FriendList and try(C_FriendList.IsFriend, guid) then return true end
@@ -1816,7 +2128,7 @@ function Main:OnSessionEvent(event, data)
       if data.winner == data.me then record.wins = record.wins + 1
       else record.losses = record.losses + 1 end
       local ladder = self:Ladder()
-      session:Send(ns.Protocol.KIND.PROFILE, UnitLevel("player"), UnitGUID("player") or "",
+      session:Send(ns.Protocol.KIND.PROFILE, ns.Plain(UnitLevel("player"), 0), ns.Plain(UnitGUID("player"), ""),
                    record.wins, record.losses, ladder.rank, ladder.legend or "")
     end
     -- under the result: why it ended, if it was not played out, and the record
@@ -2080,18 +2392,20 @@ function Main:TableTick(dt)
 end
 
 function Main:WhyAway()
-  if UnitIsDeadOrGhost and UnitIsDeadOrGhost("player") then return "dead" end
-  if (UnitAffectingCombat and UnitAffectingCombat("player")) then return "combat" end
+  if UnitIsDeadOrGhost and ns.Plain(UnitIsDeadOrGhost("player")) then return "dead" end
+  if (UnitAffectingCombat and ns.Plain(UnitAffectingCombat("player"))) then return "combat" end
   local taxi = rawget(_G, "UnitOnTaxi")
   if taxi and ns.Plain(taxi("player")) == true then return "away" end
   local y, x, z, map = nil, nil, nil, nil
   if UnitPosition then y, x, z, map = UnitPosition("player") end
   -- in an instance the position can be secret: unknown, so only death and combat count
-  y, x, map = ns.Plain(y), ns.Plain(x), ns.Plain(map)
+  y, x, z, map = ns.Plain(y), ns.Plain(x), ns.Plain(z), ns.Plain(map)
   local known = type(y) == "number" and type(x) == "number"
   local now = GetTime and GetTime() or 0
   local current = self.session and self.session.paused and self.session.paused.me
-  local inside = IsInInstance and ns.Plain(IsInInstance()) and true or false
+  -- (IsInInstance()): its second value is the instance TYPE, a truthy string
+  -- that a secret first value would otherwise have handed back as the answer
+  local inside = IsInInstance and ns.Plain((IsInInstance())) and true or false
   local last = self.tableLast
   if known then self.tableLast = { x = x, y = y, map = map, at = now } end
   self.tableLostSight = nil
@@ -2203,6 +2517,7 @@ function Main:OnRejoinOffer(sender)
   if open and ns.Transport.SameName(open.peer, sender) then return self:Rejoin(sender) end
   -- anyone else's offer is a stranger's message, and obeys who may challenge you
   if not self:AllowChallengeFrom(sender) then return end
+  if not self:FactionCheck(sender) then return end
   if self.rejoinOffer ~= sender then
     self.rejoinOffer = sender
     self:Print(("%s is holding your duel open. /fh resume to rejoin it."):format(tostring(sender)))
@@ -2217,6 +2532,8 @@ function Main:Rejoin(sender)
   end
   sender = sender or self.rejoinOffer
   if not sender then self:Print("no duel is waiting for you."); return end
+  local same, whyNot = self:FactionCheck(sender)
+  if not same then self:Print(whyNot); self.rejoinOffer = nil; return end
   self.rejoinOffer = nil
   self:EnsureTransport()
   self:NewSession(sender)
@@ -2265,7 +2582,7 @@ end
 function Main:RefreshProfiles()
   if not self.board or not self.game then return end
   local ownClass=self:PlayerClass()
-  local mine={name=UnitName("player"),level=UnitLevel("player"),unit="player",
+  local mine={name=ns.Plain((UnitName("player"))),level=ns.Plain(UnitLevel("player")),unit="player",
     icon=self.resolver:Card(ns.HERO_ID_BY_CLASS[ownClass]).icon}
   local record=self:Record()
   mine.wins, mine.losses = record.wins, record.losses
@@ -2285,7 +2602,7 @@ function Main:RefreshProfiles()
     units[#units+1]="mouseover"
     for i=1,40 do units[#units+1]="nameplate"..i end
     for _,unit in ipairs(units) do
-      if remote.guid and remote.guid~="" and UnitExists(unit) and ns.Plain(UnitGUID(unit))==remote.guid then
+      if remote.guid and remote.guid~="" and ns.Plain(UnitExists(unit)) and ns.Plain(UnitGUID(unit))==remote.guid then
         peer.unit=unit; peer.level=ns.Plain(UnitLevel(unit),peer.level); break
       end
     end
@@ -2330,6 +2647,9 @@ function Main:Rematch()
     if last.ladder then return self:StartLadder(last.deck) end
     self:StartPractice(last.my, last.foe, last.deck, last.foeDeck, last.difficulty)
   elseif self.session then
+    local p = self.session.peer
+    local same, whyNot = self:FactionCheck(p.name, p.guid, nil, p.faction)
+    if not same then self:Print(whyNot); return end
     local ok, why = self.session:AskRematch()
     if not ok then self:Print(why); return end
     if self.board and self.session.rematch == "asked" then
@@ -2436,13 +2756,13 @@ function Main:LoadCollection()
     end
   end
   -- the character's GUID keys its pack milestones in the account file (Collection:GrantPacksForLevel)
-  self.collection = ns.Collection.New(db, cdb, { characterKey = ns.Plain(UnitGUID and UnitGUID("player")) })
+  self.collection = ns.Collection.New(db, cdb, { characterKey = UnitGUID and ns.Plain(UnitGUID("player")) or nil })
 
   --[[ Grants are a FUNCTION of level, applied on every login. A character that
        levelled with the addon disabled catches up here; one that did not gets
        nothing, because the function is idempotent. ]]
   local class = self:PlayerClass()
-  local level = UnitLevel and UnitLevel("player") or 1
+  local level = UnitLevel and ns.Plain(UnitLevel("player")) or 1
   local granted = self.collection:GrantForLevel(class, level)
   self.collection:EnsureDefaultDeck(class)
   -- the first login ever: what this is and how to start, before anything it was given
@@ -2720,6 +3040,7 @@ function Main:Deck(arg)
   local newName = arg:match("^new%s+(.+)$")
   if newName then
     local _, class = UnitClass("player")
+    class = ns.Plain(class)
     local _, index = self.collection:NewDeck(newName, class)
     self:Print(("created \"%s\". Opening the builder."):format(newName))
     self:Collection()
@@ -2985,22 +3306,27 @@ function Main:AddContextMenu()
   self.menuAdded = true
   local function add(owner, root, contextData)
     if not root or not root.CreateButton then return end
-    local name = contextData and contextData.name
-    if not name or name == "" then return end
+    local name = contextData and ns.Plain(contextData.name)
+    if type(name) ~= "string" or name == "" then return end
     -- a portrait's menu knows its unit; a name in chat may know the GUID
-    local unit, guid = contextData.unit, ns.Plain(contextData.guid)
+    local unit, guid = ns.Plain(contextData.unit), ns.Plain(contextData.guid)
     --[[ Is it you? By unit or GUID when the menu has one: on Forever two
          characters can share a first name, which is all the name test sees. ]]
     local mine = ns.Plain(UnitGUID("player"))
-    if unit and UnitExists(unit) and UnitIsUnit then
+    if unit and ns.Plain(UnitExists(unit)) and UnitIsUnit then
       if ns.Plain(UnitIsUnit(unit, "player")) then return end
     elseif guid and mine then
       if guid == mine then return end
-    elseif sameCharacter(name, UnitName("player")) then
+    elseif sameCharacter(name, ns.Plain((UnitName("player")))) then
       return
     end
+    -- never offered for the other faction (Main:FactionCheck): by unit, else the GUID's race
+    local mineF = Main:FactionOf("player")
+    local theirsF = (unit and Main:FactionOf(unit)) or (not unit and Main:FactionOfGuid(guid)) or nil
+    if mineF and theirsF and mineF ~= theirsF then return end
     -- a player on another realm is addressed as Name-Realm
-    local server = contextData.server
+    local server = ns.Plain(contextData.server)
+    if type(server) ~= "string" then server = nil end
     if server and server ~= "" and not name:find("-", 1, true) then name = name .. "-" .. server:gsub("%s", "") end
     root:CreateButton("Challenge to Hearthstone", function() Main:Challenge(name, unit, guid) end)
   end
@@ -3042,11 +3368,11 @@ f:SetScript("OnEvent", function(_, event, arg1)
     end
   elseif event=="PLAYER_TARGET_CHANGED" or event=="UNIT_PORTRAIT_UPDATE" or event=="UNIT_LEVEL" or event=="GROUP_ROSTER_UPDATE" then
     Main:RefreshProfiles()
-    if event=="UNIT_LEVEL" and arg1=="player" and Main.session and Main.session:IsActive() then
-      Main.session.me.level=UnitLevel("player")
+    if event=="UNIT_LEVEL" and ns.Plain(arg1)=="player" and Main.session and Main.session:IsActive() then
+      Main.session.me.level=ns.Plain(UnitLevel("player"),Main.session.me.level)
       local record=Main:Record()
       local ladder=Main:Ladder()
-      Main.session:Send(ns.Protocol.KIND.PROFILE,UnitLevel("player"),UnitGUID("player") or "",record.wins,record.losses,ladder.rank,ladder.legend or "")
+      Main.session:Send(ns.Protocol.KIND.PROFILE,Main.session.me.level or 0,ns.Plain(UnitGUID("player"),""),record.wins,record.losses,ladder.rank,ladder.legend or "")
     end
   elseif event == "ADDON_LOADED" and arg1 == ADDON then
     --[[ SavedVariables only exist once this fires for THIS addon. They are also
@@ -4101,13 +4427,18 @@ SlashCmdList["FOREVERHEARTHSTONE"] = function(msg)
     elseif arg == "off" or arg == "hide" then S:SetVisible(false); Main:Print("nearby players: you are hidden, and so are they. /fh nearby on to undo.")
     elseif arg == "show" then S:SetVisible(true); Main:Print("nearby players: others can see you.")
     elseif arg == "test" or arg == "preview" then S:Preview(); Main:Print("nearby preview - these players are made up, and nothing was sent.")
-    else Main:Print(S:Report()); Main:Print("/fh nearby on | quiet | off | test") end
+    elseif arg == "selftest" then S:SelfTest()   -- one client checks its own addressing (docs/48)
+    else Main:Print(S:Report()); Main:Print("/fh nearby on | quiet | off | test | selftest") end
 
   elseif msg == "rewards" then
     Main:RewardHelp()   -- the Progression window: what each level and kill gives
 
+  elseif msg == "fx" or msg:match("^fx%s") then
+    -- the motion reel (docs/53): every animation in turn, or one by name
+    Main:FXReel(msg:match("^fx%s+(.-)%s*$"))
+
   elseif msg == "help dev" then
-    Main:Print("diagnostics: /fh save | icons | assets | sound | debug | progress (collection counts)")
+    Main:Print("diagnostics: /fh save | icons | assets | sound | debug | progress (collection counts) | fx [name|card|sig|schools|list|stop] (the motion reel)")
 
   else
     -- every command a player uses; diagnostics under /fh help dev

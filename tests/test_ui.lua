@@ -108,10 +108,12 @@ H.suite("ui: attack hits and health changes occur at impact and never replay",fu
     b:SetSnapshot(snapshot({}, {}, {}, {eventSeq=2,foeHeroId=9,foeHero={health=27},
       presentationEvents={{seq=2,targetId=9,amount=3,healthAfter=27,armorAfter=0}}}))
     local tl=ns.Choreography.Attack(b:Stage(),{attackerIsHero=true,attackerSide="self",defenderIsHero=true})
-    tl:Start(); tl:Tick(.20)
+    -- the blow lands at the end of the lunge (Choreography.FEEL, docs/53)
+    local impact=ns.Choreography.AttackBeats({attackerIsHero=true,defenderIsHero=true}).impact
+    tl:Start(); tl:Tick(impact-.02)
     H.eq(#b.hitLabels,0)
     H.eq(b.foeHero.health:GetText(),"30")
-    tl:Tick(.02)
+    tl:Tick(.03)
     H.ok(b.presentationLocked,"impact occurs before recovery completes")
     H.eq(#b.hitLabels,1)
     H.eq(b.foeHero.health:GetText(),"27")
@@ -179,7 +181,8 @@ H.suite("ui: played minion dissolves into its landing portrait before release",f
     H.ok(b.summonPortrait.frame:IsShown())
     H.ok(b.summonPortrait.inPlay)
     H.ok(b.flyingCard.frame:GetAlpha()<1)
-    tl:Tick(.15)
+    -- past the slam's squash (docs/53), so the portrait stands at its true size
+    tl:Tick(ns.Choreography.PlayBeats().settled+.01-.37)
     H.eq(b.flyingCard.frame:GetAlpha(),0)
     local r=b.summonPortrait.rect
     b:EndPresentation()
@@ -228,7 +231,8 @@ H.suite("ui: summon battlecries land with their own stats at every board capacit
               end
             end
             local tl=ns.Choreography.PlayMinion(stage,plan.opts)
-            tl:Start(); tl:Tick(.37)
+            -- the opponent's card is first held up to be read (Director.FOE_CARD_HOLD)
+            tl:Start(); tl:Tick(.37+(plan.opts.hold or 0))
             H.eq(b.summonPortrait.atk:GetText(),tostring(card:Attack()))
             H.eq(b.summonPortrait.hp:GetText(),tostring(card:Health()))
             tl:Tick(.2)
@@ -2406,8 +2410,12 @@ H.suite("ui: spell effects pass -- every spell its own motion", function(ns, H)
     H.eq(cast("EX1_130")[1].school, "holy", "a Paladin's in gold")
     H.eq(count(cast("CS2_011"), function(o) return o.shape == nil end), 2,
          "Savage Roar settles on each of your minions")
-    H.eq(count(cast("EX1_571"), function(o) return o.shape == "ring" end), 3,
-         "Force of Nature: a flash for each Treant")
+    --[[ (docs/55) The cast is ONE call at the caster: each Treant appears on
+         its own beat, out of its own puff, at the seat it ends up in -- a
+         fixed count of clouds at guessed seats matched neither how many came
+         nor where (the owner's report; tests/test_signature.lua counts them). ]]
+    H.eq(count(cast("EX1_571"), function(o) return o.shape == "ring" end), 1,
+         "Force of Nature: the call at the caster, never a guessed cloud per Treant")
 
     -- A heavy spell shakes the table when it LANDS, not when it is cast.
     b:ClearSprites(); b.shake.amount = 0

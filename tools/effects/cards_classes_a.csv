@@ -5,7 +5,7 @@ GVG_012,spell,,,"Heal(target, 3); If(TargetIsDamaged){Summon(EX1_001)}",,Light o
 GVG_060,battlecry,,,"Buff(friendly.minion.id=CS2_101t, 2, 2)",,Quartermaster - CS2_101t is the Silver Hand Recruit token; the buff is by card id, so Recruits made by any source count
 EX1_339,spell,,,"CopyToHand(enemy.deck~2)",,"Thoughtsteal - COPIES, so the opponent's deck is untouched; no type filter because the printed text says ""cards"", not minions"
 GVG_005,spell,,,"CopyToHand(friendly.minion)",,"Echo of Medivh - CopyToHand takes the PRINTED card, so a buffed minion echoes as its printed self"
-FP1_018,secret,MINION_DIED,PayloadIsMine,"CopyToHand(payload, 2)",,"Duplicate - the secret is pulled from the zone before its ops run, so a board wipe copies only the FIRST friendly minion to die, as in Hearthstone"
+FP1_018,secret,MINION_DIED,PayloadIsMine and not HandFull,"CopyToHand(payload, 2)",,"Duplicate - the secret is pulled from the zone before its ops run, so a board wipe copies only the FIRST friendly minion to die, as in Hearthstone"
 FP1_011,deathrattle,,,"AddRandomCard(beast)",,"Webspinner - all 32 collectible BEAST cards in the pin are minions, so the race term's implied type=MINION costs nothing"
 GVG_003,spell,,,"AddRandomCard(minion, 3less)",,"Unstable Portal - the discount is an enchantment on that generated copy, so it rides with the card and discounts nothing else"
 EX1_132,secret,DAMAGE_DEALT,PayloadTargetIsMyHero,"Damage(enemy.hero, payloadAmount)",,"Eye for an Eye - payloadAmount is the amount the event carried; a trigger's fresh ctx cannot see `dealt`. PayloadTargetIsMyHero tests ownership, so the opponent damaging their OWN hero does not arm it"

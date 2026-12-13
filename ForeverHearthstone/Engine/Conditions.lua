@@ -350,4 +350,46 @@ C.PayloadSpellHasMinionTarget = function(game, ctx)
   return t and t.printed.type == ns.CARDTYPE.MINION or false
 end
 
+--[[ SECRETS THAT WOULD BE SPENT FOR NOTHING.
+
+     A Secret whose effect cannot happen stays hidden in Hearthstone; it is not
+     revealed and thrown away (hearthstone.wiki.gg, each card's Notes). Without
+     these, the gem vanished and nothing happened, which from across the table
+     is indistinguishable from the Secret being broken. ]]
+
+-- Duplicate: "If the player's hand has 10 cards, Duplicate will not activate."
+C.HandFull = function(game, ctx, cond)
+  local who = cond and cond.side == "ENEMY" and game:Opponent(ctx.controller) or ctx.controller
+  return #game.players[who].hand >= ns.RULES.HAND_LIMIT
+end
+
+--[[ Snipe and Mirror Entity do not trigger on a minion that is already
+     mortally wounded, pending destroy, or gone from play by the time they
+     resolve (Repentance, by the wiki, still does -- it has no such guard). ]]
+C.PayloadEntityAlive = function(game, ctx)
+  local e = ctx.payload and (ctx.payload.entity or ctx.payload.card)
+  return e ~= nil and e.zone == ns.ZONE.PLAY and not e:IsDead()
+end
+
+--[[ Misdirection "will not trigger if there are no defensive targets
+     available which the attacker could be redirected to": some character other
+     than the attacker and the one it attacked, in play and not dying. Counted
+     here WITHOUT the random pick, so asking costs no draw from the shared RNG
+     stream. Mirrors the pool Selector builds for the redirect itself. ]]
+C.PayloadCanRedirect = function(game, ctx)
+  local pl = ctx.payload
+  local a, d = pl and pl.attacker, pl and pl.defender
+  for pi = 1, 2 do
+    local p = game.players[pi]
+    local chars = { p.hero }
+    for _, m in ipairs(p.board) do chars[#chars + 1] = m end
+    for _, e in ipairs(chars) do
+      if e ~= a and e ~= d and not (e.zone == ns.ZONE.PLAY and e:IsDead()) then
+        if e.printed.type == ns.CARDTYPE.HERO or e.zone == ns.ZONE.PLAY then return true end
+      end
+    end
+  end
+  return false
+end
+
 return Conditions

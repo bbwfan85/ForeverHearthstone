@@ -75,12 +75,16 @@ ns.Protocol = Protocol
 --    reaction order, summon placement, Kezan Mystic. A version-6 client would
 --    desync; it is refused.
 -- 8: resend requests bypass ordered gaps, including simultaneous packet loss.
-Protocol.VERSION = 10
+-- 11: secrets that cannot do anything are no longer spent (1.4.0: Duplicate on
+--     a full hand, Redemption on a full board, Mirror Entity and Snipe on a
+--     dying minion, Misdirection with nowhere to send the blow). A version-10
+--     client would spend them and desync; it is refused and told to update.
+Protocol.VERSION = 11
 
 --[[ The addon's own version, reported in HELLO so a mismatch can be described
      to the player ("they are on 0.2.0, you are on 0.1.0") even when the
      protocol number happens to agree. ]]
-Protocol.ADDON_VERSION = "1.3.0"   -- replaced from the .toc at load (Main.lua)
+Protocol.ADDON_VERSION = "1.4.0"   -- replaced from the .toc at load (Main.lua)
 
 --[[ 255 is the hard cap on an addon message. The margin covers the chunk header
      and leaves room for the prefix and channel bookkeeping the client adds, so

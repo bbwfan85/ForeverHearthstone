@@ -77,6 +77,9 @@ local SUITES = {
   "tests.test_playertimed",
   "tests.test_determinism",
   "tests.test_fx",
+  "tests.test_flipbook",
+  "tests.test_motion",
+  "tests.test_signature",
   "tests.test_director",
   "tests.test_assets",
   "tests.test_layout",
@@ -89,11 +92,13 @@ local SUITES = {
   "tests.test_release013",
   "tests.test_rulings",
   "tests.test_statecarry",
+  "tests.test_secretreveal",
   "tests.test_liveproperties",
   "tests.test_readiness",
   "tests.test_tour",
   "tests.test_ladder",
   "tests.test_social",
+  "tests.test_secretvalues",
 }
 
 for _, mod in ipairs(SUITES) do

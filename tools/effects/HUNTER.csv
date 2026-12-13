@@ -4,7 +4,7 @@ DS1_185,spell,,,"Damage(target, 2)",,Arcane Shot
 GVG_017,spell,,,"Draw(1); If(LastDrawnIsBeast){CostChange(lastDrawn, -4)}",,"Call Pet - a drawn Beast costs (4) less"
 GVG_043,battlecry,,,"Buff(friendly.minion~1, 1, 0)",,Glaivezooka - weapon battlecry
 EX1_531,trigger,MINION_DIED,PayloadIsMine and PayloadHasRace(beast),"Buff(self, 2, 1)",,Scavenging Hyena
-EX1_609,secret,AFTER_MINION_PLAYED,,"Damage(payload, 4)",,Snipe
+EX1_609,secret,AFTER_MINION_PLAYED,PayloadEntityAlive,"Damage(payload, 4)",,Snipe - not on a minion already dying or gone (hearthstone.wiki.gg/wiki/Snipe)
 EX1_617,spell,,,Destroy(enemy.minion~1),,Deadly Shot
 EX1_536,trigger,SECRET_REVEALED,PayloadIsMine,"Buff(self, 0, 1)",,Eaglehorn Bow - durability lives in the health layer
 EX1_539,spell,,,"If(Count(friendly.beast, 1)){Damage(target, 5)}{Damage(target, 3)}",,Kill Command

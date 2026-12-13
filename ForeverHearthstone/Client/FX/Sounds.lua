@@ -223,7 +223,25 @@ Sounds.CARD_FILES = {
   victory = "Pegasus_Stinger_Alliance",
   -- a card burned by a full hand catches fire (Hearthstone's fire underlay)
   card_burn = "Fire_Underlay_Play",
+  --[[ A Secret revealed (Cho.SecretReveal): the arcane shimmer, with the card
+       flip layered beneath it (UI_LAYERS) as the card turns face up. Both
+       recordings were already shipped; nothing new was added for this. ]]
+  secret_reveal = "ArcaneMagic_Play_Underlay",
+  --[[ THE SHEETS' OWN SOUNDS (docs/55: Signature.SOUND, Board:FXSound) --
+       recordings already shipped, paired with the impact they fit. ]]
+  fx_shatter = "GlassShatter_Underlay_Death",   -- frost shatters, a shield breaking
+  fx_armor   = "Armor_Type_A_Play_Underlay",    -- a shield forming, armour
+  fx_slash   = "Sword1_Attack_Underlay",        -- Execute, Eviscerate, a claw
+  fx_mech    = "ClunkyMechSmall_Death_Underlay",-- Dr. Boom's bots, a Shredder
+  fx_fuse    = "Fuse_Underlay_Play",            -- a Boom Bot's bomb
+  fx_holy    = "HolyMagic_Play_Underlay",
+  fx_shadow  = "ShadowMagic_Play_Underlay",
+  fx_nature  = "Nature_Magic_Underlay_Play",
+  fx_arcane  = "ArcaneMagic_Play_Underlay",
 }
+-- an explosion and a heavy blow are Hearthstone's big attack thud
+Sounds.UI_FILES.fx_explosion = "bigattack.mp3"
+Sounds.UI_FILES.fx_heavy = "bigattack.mp3"
 for key in pairs(Sounds.UI_FILES) do
   Sounds.KEYS[key] = Sounds.KEYS[key] or {}
 end
@@ -233,7 +251,7 @@ end
 --[[ Played UNDER a key rather than instead of it. A pack reveal keeps its
      rising five-step escalation (docs/06 §6.3 -- the pitch ramp WoW cannot do
      natively) and gains Hearthstone's own card flip beneath every step. ]]
-Sounds.UI_LAYERS = { card_reveal = "flipcard.mp3" }
+Sounds.UI_LAYERS = { card_reveal = "flipcard.mp3", secret_reveal = "flipcard.mp3" }
 
 --[[ Resolve a candidate name to whatever PlaySound wants.
 

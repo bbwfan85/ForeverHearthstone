@@ -46,8 +46,9 @@ Collection.__index = Collection
 ns.Collection = Collection
 
 --[[ Hearthstone's own dust values, from the pinned data (`dustHS` on every
-     Classic-and-later card). Deviation 7 permits retuning these; nothing has
-     been retuned yet, so the multiplier is 1 and changing the economy is a
+     Classic and GvG card; Naxxramas from SET_DUST below). Deviation 7
+     permits retuning these; nothing has been retuned yet, so the multiplier
+     is 1 and changing the economy is a
      one-line data change rather than a hunt through the code. ]]
 Collection.DUST_SCALE = 1
 
@@ -58,6 +59,28 @@ Collection.DUST_SCALE = 1
 local FALLBACK_DUST = {
   FREE      = { craft = nil, craftGolden = nil, de = 5,   deGolden = 50 },
   COMMON    = { craft = nil, craftGolden = nil, de = 5,   deGolden = 50 },
+}
+
+--[[ NAXXRAMAS IS CRAFTABLE HERE, though not in the pin (2026-12-13, docs/04).
+     At the pinned patch an adventure's cards were bought by wing and could be
+     neither crafted nor disenchanted, so the data carries no `dustHS` for them
+     and they used to fall through to the Basic fallback above. Here they come
+     from boss kills and level grants instead, and the owner's call is that bad
+     luck, or one missing card, must never block a deck -- so every collectible
+     Naxx card crafts and disenchants at Hearthstone's standard prices by rarity,
+     the ones Blizzard itself used once adventures left Standard, and the same
+     values every Classic and GvG card already carries:
+       { craft, craftGolden, de, deGolden }, laid out exactly as `dustHS` is.
+     A per-set table rather than an edit to Data/PrintedCards.lua, which is
+     generated (tools/import_cards.py) and would lose it on the next import.
+     craftGolden is listed for the shape only: goldens stay drop-only (Craft). ]]
+Collection.SET_DUST = {
+  NAXX = {
+    COMMON    = { 40,   400,  5,   50 },
+    RARE      = { 100,  800,  20,  100 },
+    EPIC      = { 400,  1600, 100, 400 },
+    LEGENDARY = { 1600, 3200, 400, 1600 },
+  },
 }
 
 -- ========================================================= construction
@@ -166,15 +189,20 @@ end
 
 --[[ Dust values for a card: craft, craftGolden, disenchant, disenchantGolden.
 
-     Read from the printed data, never from a table in this file. A card whose
-     printed data carries no dust array is Basic, and Basic cannot be crafted --
-     so `craft` is nil and the disenchant value falls back, which is the D3
-     safety valve rather than an income source. ]]
+     Read from the printed data; the one exception is a set the pin left
+     uncraftable that this game crafts anyway (SET_DUST: Naxxramas), and only
+     for its collectible cards -- a boss's own hero card or a token is never a
+     recipe. Anything else with no dust array (Basic, the promo and reward
+     cards) cannot be crafted -- so `craft` is nil and the disenchant value
+     falls back, which is the D3 safety valve rather than an income source. ]]
 function Collection:DustValues(cardId)
   local p = self.printed[cardId]
   if not p then return nil end
   local s = Collection.DUST_SCALE
   local d = p.dustHS
+  if not d and p.collectible and Collection.SET_DUST[p.set] then
+    d = Collection.SET_DUST[p.set][p.rarity]
+  end
   if d then
     return { craft = d[1] * s, craftGolden = d[2] * s,
              de = d[3] * s, deGolden = d[4] * s, craftable = true }
@@ -191,10 +219,16 @@ function Collection:Dust() return self.account.dust or 0 end
 function Collection:Craft(cardId)
   local v = self:DustValues(cardId)
   if not v then return false, "no such card" end
-  if not v.craftable then
-    return false, "Basic cards are granted, not crafted -- you already own them"
-  end
   local p = self.printed[cardId]
+  --[[ The Basic explanation only for a Basic card. Every uncraftable card used
+       to be told it was Basic -- Naxxramas cards included, before SET_DUST --
+       which is wrong twice over for a promo or reward card you do NOT own. ]]
+  if not v.craftable then
+    if p.set == "CORE" then
+      return false, "Basic cards are granted, not crafted -- you already own them"
+    end
+    return false, (p.name or cardId) .. " cannot be crafted"
+  end
   if p.class ~= "NEUTRAL" and p.class ~= self.character.class then
     return false, "that is another class's card"
   end
@@ -686,6 +720,64 @@ Collection.SEARCH_RARITY = { common = "COMMON", rare = "RARE", epic = "EPIC", le
 Collection.SEARCH_SET = { basic = "CORE", classic = "EXPERT1", naxx = "NAXX", naxxramas = "NAXX",
                           gvg = "GVG", ["goblins vs gnomes"] = "GVG" }
 
+--[[ What the search box looks in, beyond the name: the rules text, the
+     minion's tribe ("pirate", "mech"), its type, class, rarity and set, and
+     its keywords and tags ("taunt", "battlecry", "divine shield"). Every word
+     typed must match somewhere, in any order, so "pirate legendary" or
+     "mage freeze" narrow the list, and a plural is forgiven ("pirates",
+     "murlocs"). Built once per card. ]]
+Collection.SEARCH_RACE = { BEAST = "beast", MURLOC = "murloc", DEMON = "demon", MECHANICAL = "mech mechanical",
+                           DRAGON = "dragon", PIRATE = "pirate", TOTEM = "totem" }
+local SET_WORDS = { CORE = "basic", EXPERT1 = "classic", NAXX = "naxx naxxramas",
+                    GVG = "gvg goblins vs gnomes", REWARD = "reward" }
+local haystacks = {}
+
+local function haystackOf(id, p)
+  local h = haystacks[id]
+  if h and h.p == p then return h.text end
+  local body = (p.text or ""):gsub("<[^>]+>", ""):gsub("[%[%]%$#]", "")
+  local parts = { p.name or "", body }
+  local function add(v) if v and v ~= "" then parts[#parts + 1] = v end end
+  add(p.race and (Collection.SEARCH_RACE[p.race] or p.race))
+  add(p.type); add(p.class); add(p.rarity); add(SET_WORDS[p.set])
+  for _, list in ipairs({ p.keywords or {}, p.scriptTags or {} }) do
+    for _, k in ipairs(list) do
+      add((k:gsub("_", " ")))
+      add((k:gsub("(%l)(%u)", "%1 %2")))
+      if k == "ENRAGED" then add("enrage") end
+    end
+  end
+  local text = table.concat(parts, " | "):lower()
+  haystacks[id] = { p = p, text = text }
+  return text
+end
+
+local function wordIn(hay, w)
+  if hay:find(w, 1, true) then return true end
+  if #w > 3 then
+    if w:sub(-3) == "ies" and hay:find(w:sub(1, -4) .. "y", 1, true) then return true end
+    if w:sub(-2) == "es" and hay:find(w:sub(1, -3), 1, true) then return true end
+    if w:sub(-1) == "s" and hay:find(w:sub(1, -2), 1, true) then return true end
+  end
+  return false
+end
+
+--- Does card `id` (printed `p`) match what was typed? `needle`: lowercased, trimmed.
+function Collection.SearchMatches(id, p, needle)
+  if needle == "" then return true end
+  --[[ A rarity or a set typed alone is that filter, as in Hearthstone
+       ("legendary", "gvg"): the browser has no other control for them. ]]
+  local rarity, set = Collection.SEARCH_RARITY[needle], Collection.SEARCH_SET[needle]
+  if rarity then return p.rarity == rarity end
+  if set then return p.set == set end
+  local hay = haystackOf(id, p)
+  if hay:find(needle, 1, true) then return true end
+  for w in needle:gmatch("[^%s,]+") do
+    if not wordIn(hay, w) then return false end
+  end
+  return true
+end
+
 function Collection:Browse(filter)
   filter = filter or {}
   local out = {}
@@ -714,16 +806,7 @@ function Collection:Browse(filter)
       if keep and filter.rarity then keep = p.rarity == filter.rarity end
       if keep and filter.text and filter.text ~= "" then
         local needle = filter.text:lower():gsub("^%s+", ""):gsub("%s+$", "")
-        --[[ A rarity or a set typed in the search box is that filter, as in
-             Hearthstone ("legendary", "gvg"): the browser has no other
-             control for them. Anything else searches name and text. ]]
-        local rarity, set = Collection.SEARCH_RARITY[needle], Collection.SEARCH_SET[needle]
-        if rarity then keep = p.rarity == rarity
-        elseif set then keep = p.set == set
-        else
-          keep = (p.name and p.name:lower():find(needle, 1, true) ~= nil)
-              or (p.text and p.text:gsub("<[^>]+>", ""):lower():find(needle, 1, true) ~= nil)
-        end
+        keep = Collection.SearchMatches(id, p, needle)
       end
       if keep and filter.golden then keep = golden > 0 end
 

@@ -25,6 +25,22 @@ reply for a troll to count.
 
 Rejoin offers from a blocked player are ignored too.
 
+**The same faction (2026-12-13).** The owner's rule: "we shouldn't be noticing
+people cross faction or allowing cross faction duels". It sits beside the
+proximity gate (`Main:NearEnough`) as `Main:FactionCheck`, and applies to:
+
+- challenging: `/fh duel`, `/fh duel Name`, the menu entry (which is not even
+  offered for an other-faction unit), Duel a Player, and Social's Duel;
+- Accept, Rematch, Rejoin, and a rejoin offer;
+- every incoming HELLO.
+
+An incoming challenge from the other faction is dropped in silence, like any
+refused one. Our own challenge answered by the other faction is called off,
+with the reason given. The faction comes from the unit when the client shows
+one, or from the HELLO's new trailing field 18. Either one saying "different"
+is enough to refuse. Unknown (neutral, absent, or a secret read) refuses
+nothing. Details are in docs/48.
+
 ## Drops you can see
 
 **The bug:** drops used the board's stage whenever a board existed. The board is kept, hidden,

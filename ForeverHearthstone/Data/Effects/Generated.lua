@@ -161,7 +161,7 @@ S['EX1_131'] = {combo={ops={{op="Summon",cardId="EX1_131t"}}}}
 S['EX1_132'] = {secret={on=ns.EVENT.DAMAGE_DEALT,cond={c="PayloadTargetIsMyHero"},ops={{op="Damage",sel={side="ENEMY",type="HERO",hero=true},amount={payloadAmount=true}}}}}
 S['EX1_133'] = {battlecry={ops={{op="Damage",sel={target=true},amount=1}}},combo={ops={{op="Damage",sel={target=true},amount=2}}}}
 S['EX1_134'] = {combo={ops={{op="Damage",sel={target=true},amount=2}}}}
-S['EX1_136'] = {secret={on=ns.EVENT.MINION_DIED,cond={c="PayloadIsMine"},ops={{op="Resurrect",sel={payloadEntity=true},health=1}}}}
+S['EX1_136'] = {secret={on=ns.EVENT.MINION_DIED,cond={c="All",of={{c="PayloadIsMine"},{c="Not",of={c="BoardFull"}}}},ops={{op="Resurrect",sel={payloadEntity=true},health=1}}}}
 S['EX1_137'] = {combo={ops={{op="Damage",sel={side="ENEMY",type="HERO",hero=true},amount=2},{op="ScheduleNextTurn",ops={{op="AddCardToHand",cardId="EX1_137"}}}}},spell={ops={{op="Damage",sel={side="ENEMY",type="HERO",hero=true},amount=2}}}}
 S['EX1_144'] = {spell={ops={{op="ReturnToHand",sel={target=true},cost=-2}}}}
 S['EX1_145'] = {spell={ops={{op="AddCostMod",side="SELF",duration=ns.DURATION.END_OF_TURN,appliesTo="SPELL",amount=-3,charges=1}}}}
@@ -203,7 +203,7 @@ S['EX1_283'] = {battlecry={ops={{op="Freeze",sel={target=true}}}}}
 S['EX1_284'] = {battlecry={ops={{op="Draw",count=1}}}}
 S['EX1_287'] = {secret={on=ns.EVENT.SPELL_CAST,cancels=true,ops={}}}
 S['EX1_289'] = {secret={on=ns.EVENT.PRE_ATTACK,cond={c="PayloadTargetIsHero"},ops={{op="GainArmor",sel={side="FRIENDLY",type="HERO",hero=true},amount=8}}}}
-S['EX1_294'] = {secret={on=ns.EVENT.AFTER_MINION_PLAYED,cond={c="Not",of={c="BoardFull"}},ops={{op="CopyToBoard",sel={payloadEntity=true},fromPrinted=true}}}}
+S['EX1_294'] = {secret={on=ns.EVENT.AFTER_MINION_PLAYED,cond={c="All",of={{c="Not",of={c="BoardFull"}},{c="PayloadEntityAlive"}}},ops={{op="CopyToBoard",sel={payloadEntity=true},fromPrinted=true}}}}
 S['EX1_295'] = {secret={on=ns.EVENT.PRE_DAMAGE,cancels=true,cond={c="PayloadFatalToMyHero"},ops={{op="GiveKeyword",sel={side="FRIENDLY",type="HERO",hero=true},keywords={"IMMUNE"},duration=ns.DURATION.END_OF_TURN}}}}
 S['EX1_298'] = {triggers={{on=ns.EVENT.TURN_END,cond={c="PayloadIsMine"},ops={{op="Damage",sel={random=1,side="ENEMY",hero=true},amount=8}}}}}
 S['EX1_301'] = {battlecry={ops={{op="LoseManaCrystal",count=1}}}}
@@ -260,7 +260,7 @@ S['EX1_507'] = {aura={sel={exclude="SELF",side="ANY",race="MURLOC",type="MINION"
 S['EX1_508'] = {aura={sel={exclude="SELF",side="ANY",race="MURLOC",type="MINION"},atk=1,hp=0}}
 S['EX1_509'] = {triggers={{on=ns.EVENT.MINION_SUMMONED,cond={c="All",of={{c="PayloadHasRace",race="MURLOC"},{c="Not",of={c="PayloadIsSelf"}}}},ops={{op="Buff",sel={self=true},atk=1,hp=0}}}}}
 S['EX1_531'] = {triggers={{on=ns.EVENT.MINION_DIED,cond={c="All",of={{c="PayloadIsMine"},{c="PayloadHasRace",race="BEAST"}}},ops={{op="Buff",sel={self=true},atk=2,hp=1}}}}}
-S['EX1_533'] = {secret={on=ns.EVENT.PRE_ATTACK,cond={c="PayloadTargetIsMyHero"},ops={{op="RetargetAttack",sel={random=1,excludeDefender=true,excludeAttacker=true,side="ANY",hero=true}}}}}
+S['EX1_533'] = {secret={on=ns.EVENT.PRE_ATTACK,cond={c="All",of={{c="PayloadTargetIsMyHero"},{c="PayloadCanRedirect"}}},ops={{op="RetargetAttack",sel={random=1,excludeDefender=true,excludeAttacker=true,side="ANY",hero=true}}}}}
 S['EX1_534'] = {deathrattle={ops={{op="Summon",cardId="EX1_534t",count=2}}}}
 S['EX1_536'] = {triggers={{on=ns.EVENT.SECRET_REVEALED,cond={c="PayloadIsMine"},ops={{op="Buff",sel={self=true},atk=0,hp=1}}}}}
 S['EX1_537'] = {spell={ops={{op="Damage",sel={target=true},amount=5},{op="Damage",sel={adjacent="TARGET",type="MINION"},amount=2}}}}
@@ -302,7 +302,7 @@ S['EX1_604'] = {triggers={{on=ns.EVENT.DAMAGE_DEALT,cond={c="PayloadIsMinion"},o
 S['EX1_606'] = {spell={ops={{op="GainArmor",sel={side="FRIENDLY",type="HERO",hero=true},amount=5},{op="Draw",count=1}}}}
 S['EX1_607'] = {spell={ops={{op="Damage",sel={target=true},amount=1},{op="Buff",sel={target=true},atk=2,hp=0}}}}
 S['EX1_608'] = {aura={sel={side="FRIENDLY",zone="HAND",type="SPELL"},cost=-1}}
-S['EX1_609'] = {secret={on=ns.EVENT.AFTER_MINION_PLAYED,ops={{op="Damage",sel={payloadEntity=true},amount=4}}}}
+S['EX1_609'] = {secret={on=ns.EVENT.AFTER_MINION_PLAYED,cond={c="PayloadEntityAlive"},ops={{op="Damage",sel={payloadEntity=true},amount=4}}}}
 S['EX1_610'] = {secret={on=ns.EVENT.PRE_ATTACK,cond={c="PayloadTargetIsHero"},ops={{op="Damage",sel={side="ENEMY",hero=true},amount=2}}}}
 S['EX1_611'] = {secret={on=ns.EVENT.PRE_ATTACK,cancels=true,cond={c="All",of={{c="PayloadAttackerIsMinion"},{c="PayloadAttackerIsEnemy"}}},ops={{op="ReturnToHand",sel={payloadAttacker=true},cost=2}}}}
 S['EX1_612'] = {battlecry={ops={{op="AddCostMod",side="SELF",duration=ns.DURATION.END_OF_TURN,appliesTo="SECRET",setTo=0,charges=1}}}}
@@ -337,7 +337,7 @@ S['FP1_014'] = {deathrattle={ops={{op="Conditional",cond={c="All",of={{c="DiedTh
 S['FP1_015'] = {deathrattle={ops={{op="Conditional",cond={c="All",of={{c="DiedThisGame",cardId="FP1_014"},{c="Not",of={c="CountAtLeast",sel={side="FRIENDLY",type="MINION",cardId="FP1_014t"},min=1}}}},thenOps={{op="Summon",cardId="FP1_014t"}}}}}}
 S['FP1_016'] = {battlecry={ops={{op="Silence",sel={exclude="SELF",side="FRIENDLY",type="MINION"}}}}}
 S['FP1_017'] = {aura={sel={side="ANY",zone="HAND",type="MINION",hasBattlecry=true},cost=2}}
-S['FP1_018'] = {secret={on=ns.EVENT.MINION_DIED,cond={c="PayloadIsMine"},ops={{op="CopyToHand",sel={payloadEntity=true},count=2}}}}
+S['FP1_018'] = {secret={on=ns.EVENT.MINION_DIED,cond={c="All",of={{c="PayloadIsMine"},{c="Not",of={c="HandFull"}}}},ops={{op="CopyToHand",sel={payloadEntity=true},count=2}}}}
 S['FP1_020'] = {secret={on=ns.EVENT.MINION_DIED,cond={c="All",of={{c="PayloadIsMine"},{c="CountAtLeast",sel={side="FRIENDLY",type="MINION"},min=1}}},ops={{op="Buff",sel={random=1,side="FRIENDLY",type="MINION"},atk=3,hp=2}}}}
 S['FP1_021'] = {deathrattle={ops={{op="Damage",sel={side="ANY",type="MINION"},amount=1}}}}
 S['FP1_022'] = {deathrattle={ops={{op="MoveToBoard",sel={random=1,side="FRIENDLY",zone="HAND",race="DEMON",type="MINION"}}}}}

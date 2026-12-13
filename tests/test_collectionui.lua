@@ -201,6 +201,35 @@ H.suite("collection ui: search matches name and text", function(ns, H)
   H.ok(#taunts > 10, ("and searching text finds %d Taunt cards"):format(#taunts))
 end)
 
+H.suite("collection ui: search finds tribes, tags and plurals", function(ns, H)
+  local c = ns.Collection.New({}, { class = "MAGE" })
+  local function ids(text)
+    local t = {}
+    for _, e in ipairs(c:Browse({ all = true, text = text })) do t[e.cardId] = true end
+    return t
+  end
+  -- every collectible pirate, by tribe, plus cards that only mention them
+  local pirate = ids("pirate")
+  for id, p in pairs(c.printed) do
+    if p.collectible and p.race == "PIRATE" then
+      H.ok(pirate[id], ("'pirate' finds the pirate %s"):format(p.name))
+    end
+  end
+  H.ok(pirate["GVG_075"], "'pirate' finds Ship's Cannon, which names pirates in its text")
+  H.ok(pirate["CS2_146"], "'pirate' finds Southsea Deckhand, whose text never says pirate")
+  H.ok(ids("pirates")["CS2_146"], "a plural is forgiven")
+  local mechs, missed = ids("mechs"), 0
+  for id, p in pairs(c.printed) do
+    if p.collectible and p.race == "MECHANICAL" and not mechs[id] then missed = missed + 1 end
+  end
+  H.eq(missed, 0, "'mechs' finds every Mech")
+  local bc = ids("battlecry")
+  H.ok(bc["NEW1_018"], "'battlecry' finds Bloodsail Raider")
+  local both = ids("pirate battlecry")
+  H.ok(both["NEW1_018"] and not both["CS2_146"], "two words must both match, in any order")
+  H.ok(ids("divine shield")["EX1_008"], "a two-word keyword is found")
+end)
+
 H.suite("collection ui: an entry knows whether it can be crafted", function(ns, H)
   local c = ns.Collection.New({}, { class = "MAGE" })
   local function find(list, id)
@@ -213,6 +242,31 @@ H.suite("collection ui: an entry knows whether it can be crafted", function(ns, 
   H.ok(rich.canCraft, "yes with plenty")
   local basic = find(c:Browse({ all = true }), "CS2_182")    -- Chillwind Yeti, Basic
   H.notOk(basic.craftable, "and a Basic card is never craftable, whatever the dust")
+end)
+
+H.suite("collection ui: an unowned Naxxramas legendary is a craftable row", function(ns, H)
+  --[[ docs/04, 2026-12-13. The craft controls read only `craftable` and
+       `craftCost`, so a Naxx card needs nothing of its own in the screen. ]]
+  local c = ns.Collection.New({}, { class = "MAGE" })
+  local function find(list, id)
+    for _, e in ipairs(list) do if e.cardId == id then return e end end
+  end
+  H.notOk(find(c:Browse({}), "FP1_010"), "the Owned view leaves out a card you do not have")
+  local row = find(c:Browse({ all = true }), "FP1_010")       -- Maexxna
+  H.ok(row, "the crafting view lists it")
+  H.eq(row.owned + row.golden, 0, "unowned")
+  H.ok(row.craftable, "craftable")
+  H.eq(row.craftCost, 1600, "for 1600")
+  H.notOk(row.canCraft, "but not with no dust")
+  c.account.dust = 1600
+  for _, text in ipairs({ "naxx", "naxxramas", "maexxna", "legendary" }) do
+    local r = find(c:Browse({ all = true, text = text }), "FP1_010")
+    H.ok(r and r.craftable and r.craftCost == 1600 and r.canCraft,
+         ("searching '%s' finds it craftable for 1600"):format(text))
+  end
+  local cls = find(c:Browse({ all = true, playable = "MAGE", set = "NAXX" }), "FP1_018")
+  H.ok(cls and cls.canCraft and cls.craftCost == 40, "the Mage's Naxx card is a 40-dust row")
+  H.notOk(find(c:Browse({ all = true, playable = "MAGE" }), "FP1_020"), "another class's is not offered")
 end)
 
 --============================================================ the frames
@@ -1327,6 +1381,28 @@ H.suite("collection ui: crafting says what it costs before you press it", functi
          "and how short you are")
     H.eq(ui.craftButton.text:GetText(), "Craft " .. v.craft, "the footer's Craft too")
     H.ok(ui.dustButton.text:GetText():find("Disenchant +", 1, true), "Disenchant says what it gives")
+  end)
+end)
+
+H.suite("collection ui: an unowned Naxxramas legendary offers Craft 1600", function(ns, H)
+  withUI(ns, function(Main)
+    local ui = Main:Collection()
+    Main.collection.account.dust = 1000
+    ui.filter.all = true
+    ui.search:SetText("maexxna")
+    local card
+    for _, e in ipairs(ui:Entries()) do if e.cardId == "FP1_010" then card = e end end
+    H.ok(card, "the crafting view finds Maexxna")
+    ui:OnCardClick(card, "RightButton")
+    H.eq(ui.inspectCraft.text:GetText(), "Craft 1600", "the Craft button carries its price")
+    H.ok(ui.inspectCost:GetText():find("600 short", 1, true), "and the line says how short you are")
+    H.notOk(ui.inspectCost:GetText():find("Basic", 1, true), "and never that it is Basic")
+    ui.inspect.frame:Hide()
+    local basic
+    ui.search:SetText("chillwind yeti")
+    for _, e in ipairs(ui:Entries()) do if e.cardId == "CS2_182" then basic = e end end
+    ui:OnCardClick(basic, "RightButton")
+    H.eq(ui.inspectCost:GetText(), "Basic cards are granted, not crafted", "a Basic card still says so")
   end)
 end)
 

@@ -37,6 +37,8 @@ local LOAD_ORDER = {
   "ForeverHearthstone/Data/Effects/Handwritten.lua",
   -- Client layer. Assets/ and FX/ are deliberately WoW-API-free so they load and
   -- run headless exactly like Engine/. Client/UI/ (frames) is NOT loaded here.
+  -- Secrets.lua first: ns.Plain, which any Client file may want (its own header)
+  "ForeverHearthstone/Client/Secrets.lua",
   "ForeverHearthstone/Client/Assets/HearthstoneArt.lua",
   "ForeverHearthstone/Client/Assets/ArtCrop.lua",
   "ForeverHearthstone/Client/Assets/CardText.lua",
@@ -47,10 +49,13 @@ local LOAD_ORDER = {
   "ForeverHearthstone/Client/Assets/GenericArt.lua",
   "ForeverHearthstone/Client/Assets/Resolver.lua",
   "ForeverHearthstone/Client/FX/Timeline.lua",
+  "ForeverHearthstone/Client/FX/Flipbook.lua",
   "ForeverHearthstone/Client/FX/Choreography.lua",
   "ForeverHearthstone/Client/FX/SpellFX.lua",
+  "ForeverHearthstone/Client/FX/Signature.lua",
   "ForeverHearthstone/Client/FX/Director.lua",
   "ForeverHearthstone/Client/FX/Sounds.lua",
+  "ForeverHearthstone/Client/FX/Reel.lua",
   "ForeverHearthstone/Client/UI/Layout.lua",
   "ForeverHearthstone/Client/UI/CollectionLayout.lua",
   "ForeverHearthstone/Client/Actions.lua",

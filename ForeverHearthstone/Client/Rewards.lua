@@ -50,18 +50,13 @@ local ADDON, ns = ...
 local Rewards = {}
 ns.Rewards = Rewards
 
---[[ SECRET VALUES. Midnight's addon disarmament is live in Forever (docs/07),
-     and inside instances unit reads -- GUIDs, classification, tap state, even
-     levels -- can come back as SECRET values: displayable, but comparing one,
-     indexing a table with one or testing it as a boolean is a Lua error. That
-     was the "small error in instances". Every unit read on the kill path goes
-     through here: a secret answers as the fallback, as if the API were silent.
-     issecretvalue is looked up per call, so a client without it reads plain. ]]
-function ns.Plain(v, fallback)
-  local isSecret = rawget(_G, "issecretvalue")
-  if v == nil or (isSecret and isSecret(v)) then return fallback end
-  return v
-end
+--[[ SECRET VALUES (Client/Secrets.lua). Any unit read -- GUIDs,
+     classification, creature type, tap state, levels, XP, IsInInstance, an
+     event's payload -- can come back SECRET, in the open world as well as in
+     instances. Every one on the kill path goes through Plain: a secret answers
+     as the fallback, as if the API were silent, and a multi-return API is
+     truncated with parentheses first so its second value is never taken for
+     the fallback (that is how a secret creatureTypeID reached Drops.Eligible). ]]
 local Plain = ns.Plain
 
 --[[ Two events for one death (PLAYER_TARGET_DIED and PARTY_KILL) arrive in the
@@ -127,7 +122,7 @@ function Rewards:Start()
                  :format(table.concat(self.missingEvents, ", ")))
   end
   f:SetScript("OnEvent", function(_, event, ...) self:OnEvent(event, ...) end)
-  self.xp = UnitXP and UnitXP("player") or 0
+  self.xp = UnitXP and Plain(UnitXP("player")) or 0
 end
 
 function Rewards:Stop()
@@ -140,7 +135,8 @@ end
 function Rewards:OnEvent(event, ...)
   local a1 = ...
   if event == "PLAYER_XP_UPDATE" then
-    self.xp = UnitXP and UnitXP("player") or self.xp
+    -- a secret XP reading is no reading: the last plain one stands
+    self.xp = UnitXP and Plain(UnitXP("player")) or self.xp
 
   elseif event == "PLAYER_TARGET_DIED" then
     self:OnKill("target", UnitGUID and Plain(UnitGUID("target")))
@@ -156,7 +152,9 @@ function Rewards:OnEvent(event, ...)
   elseif event == "ENCOUNTER_END" then
     -- (encounterID, encounterName, difficultyID, groupSize, success)
     local id, _, difficulty, size, success = ...
-    if success == 1 or success == true then self:Boss(id, difficulty, size) end
+    -- a secret "success" is not a kill: no boss is paid on data nobody can read
+    success = Plain(success)
+    if success == 1 or success == true then self:Boss(Plain(id), Plain(difficulty), Plain(size)) end
 
   elseif event == "ENCOUNTER_STATE_CHANGED" then
     -- Only if ENCOUNTER_END is unavailable: its payload is unconfirmed, so
@@ -164,7 +162,7 @@ function Rewards:OnEvent(event, ...)
     if not self.hasEncounterEnd then self:Boss(nil, nil, nil) end
 
   elseif event == "PLAYER_LEVEL_UP" then
-    self:OnLevelUp(a1)
+    self:OnLevelUp(Plain(a1))
 
   elseif event == "PLAYER_LOGOUT" then
     self:OnLogout()
@@ -177,7 +175,7 @@ function Rewards:UnitForGUID(guid)
   local units = { "target", "focus", "mouseover", "targettarget" }
   for i = 1, 40 do units[#units + 1] = "nameplate" .. i end
   for _, unit in ipairs(units) do
-    if UnitExists and UnitExists(unit) and Plain(UnitGUID(unit)) == guid then return unit end
+    if UnitExists and Plain(UnitExists(unit)) and Plain(UnitGUID(unit)) == guid then return unit end
   end
   return nil
 end
@@ -191,7 +189,12 @@ function Rewards:Describe(unit)
   elseif classification == "rare" or classification == "rareelite" then kind = "rare"
   elseif classification == "elite" then kind = "elite" end
 
-  local creatureType = UnitCreatureType and Plain(UnitCreatureType(unit)) or nil
+  --[[ Parenthesised: UnitCreatureType returns (name, creatureTypeID), and
+       without the parentheses a secret name made Plain hand back the ID --
+       itself secret -- as its fallback. Drops.Eligible then indexed a table
+       with it on every kill (Client/Secrets.lua). ]]
+  local creatureType = UnitCreatureType and Plain((UnitCreatureType(unit))) or nil
+  if type(creatureType) ~= "string" then creatureType = nil end
   --[[ CRITTERS, THREE WAYS. The creature type is localised (English only), so
        it is backed by the classification -- "minus"/"trivial" is how the
        client marks a critter or a harmless mob in any language -- and, below
@@ -218,7 +221,7 @@ end
      ONE KILL, ONE ROLL: a solo kill can raise both PLAYER_TARGET_DIED and
      PARTY_KILL, so each victim GUID is rolled at most once. ]]
 function Rewards:OnKill(unit, guid)
-  if not unit or not (UnitExists and UnitExists(unit)) then return end
+  if not unit or not (UnitExists and Plain(UnitExists(unit))) then return end
   if UnitIsPlayer and Plain(UnitIsPlayer(unit)) then return end   -- PvP kills pay nothing
   --[[ Someone else's kill. PLAYER_TARGET_DIED fires whenever your TARGET dies,
        whoever killed it; below 60 the XP gate catches that, but at 60 there
@@ -246,8 +249,10 @@ function Rewards:OnKill(unit, guid)
   --[[ A raid or dungeon boss inside an instance is paid by its ENCOUNTER_END
        (Rewards:Boss): its Naxxramas card, guaranteed on a first kill. Rolled
        here as well, a raid boss -- classified "worldboss" -- paid twice.
-       Here it counts as the elite it is. ]]
-  if kill.kind == "boss" and self.hasEncounterEnd and IsInInstance and IsInInstance() then
+       Here it counts as the elite it is. A SECRET answer to "are we inside"
+       counts as inside: the cheaper reading, so a secret can never pay a
+       raid boss twice. ]]
+  if kill.kind == "boss" and self.hasEncounterEnd and IsInInstance and Plain((IsInInstance()), true) then
     kill.kind = "elite"
   end
   local xpBefore, levelBefore = self.xp, kill.playerLevel
@@ -262,7 +267,7 @@ function Rewards:OnKill(unit, guid)
 
   C_Timer.After(XP_WINDOW, function()
     -- a kill that LEVELS you resets UnitXP, so a new level counts as XP gained
-    local levelNow = (UnitLevel and UnitLevel("player")) or levelBefore
+    local levelNow = (UnitLevel and Plain(UnitLevel("player"))) or levelBefore
     kill.grantsXP = levelNow > levelBefore or (self.xp or 0) > (xpBefore or 0)
     self:Resolve(kill)
   end)
@@ -274,6 +279,8 @@ end
      gear the natural way to fill the adventure. A repeat kill inside one
      minute (both boss events firing) is ignored. ]]
 function Rewards:Boss(encounterID, difficulty, size)
+  -- an encounter ID is a table KEY below: a secret one is no ID at all
+  encounterID, size = Plain(encounterID), Plain(size)
   local now = GetTime and GetTime() or 0
   if self.lastBossAt and now - self.lastBossAt < 60 and self.lastBossId == encounterID then return end
   self.lastBossAt, self.lastBossId = now, encounterID
@@ -283,8 +290,8 @@ function Rewards:Boss(encounterID, difficulty, size)
   if encounterID then ch.bossKills[encounterID] = (ch.bossKills[encounterID] or 0) + 1 end
   local kill = {
     kind = "boss",
-    playerLevel = (UnitLevel and UnitLevel("player")) or 1,
-    mobLevel = (UnitLevel and UnitLevel("player")) or 1,
+    playerLevel = (UnitLevel and Plain(UnitLevel("player"))) or 1,
+    mobLevel = (UnitLevel and Plain(UnitLevel("player"))) or 1,
     grantsXP = true,
     guaranteed = first or (tonumber(size) or 0) > 5,
   }
@@ -318,12 +325,15 @@ end
 function Rewards:OnLevelUp(level)
   if not self.collection then return end
   local _, class = UnitClass("player")
-  level = level or (UnitLevel and UnitLevel("player"))
+  class = Plain(class)
+  level = Plain(level) or (UnitLevel and Plain(UnitLevel("player")))
+  -- a level nobody can read grants nothing now; the next login catches up
+  if type(level) ~= "number" then return end
   local before = {}
   for id in pairs(ns.PrintedCards) do before[id] = self.collection:Count(id) end
   local granted = self.collection:GrantForLevel(class, level)
   local summary = {}
-  local packs = self.collection:GrantPacksForLevel(level or (UnitLevel and UnitLevel("player")))
+  local packs = self.collection:GrantPacksForLevel(level)
   if packs > 0 then
     summary[#summary + 1] = tostring(packs) .. (packs == 1 and " pack" or " packs")
     self.unsaved = self.unsaved + packs

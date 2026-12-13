@@ -4,8 +4,8 @@ EX1_625,spell,,,"If(HeroPowerIs(EX1_625t)){SetHeroPower(EX1_625t2)}{If(HeroPower
 EX1_411,property,,,"WeaponAttackCost()",,Gorehowl - spends 1 Attack instead of durability against a MINION only; a hero swing still costs durability
 DS1_188,property,,,"ImmuneWhileAttacking()",,"Gladiator's Longbow - cannot be a trigger: only secrets resolve inline, so a queued Immune would land after the retaliation"
 GVG_063,trigger,MINION_DIED,PayloadIsMine,"Buff(self, 1, 0)",hand,Bolvar Fordragon - grows while held in HAND; the only card in the pool that triggers from there
-EX1_136,secret,MINION_DIED,PayloadIsMine,"Resurrect(payload, 1)",,Redemption - only on the opponent's turn, like every secret
-EX1_533,secret,PRE_ATTACK,PayloadTargetIsMyHero,"RetargetAttack(any.char!attacker!defender~1)",,Misdirection - another RANDOM character, so neither the attacker nor the original target
+EX1_136,secret,MINION_DIED,PayloadIsMine and not BoardFull,"Resurrect(payload, 1)",,Redemption - only on the opponent's turn, like every secret; not with no room to return it
+EX1_533,secret,PRE_ATTACK,PayloadTargetIsMyHero and PayloadCanRedirect,"RetargetAttack(any.char!attacker!defender~1)",,Misdirection - another RANDOM character, so neither the attacker nor the original target
 tt_010,secret,SPELL_CAST,"not PayloadIsMine and PayloadSpellHasMinionTarget and not BoardFull","Summon(tt_010a); RetargetSpell(lastSummoned)",,Spellbender - the 1/3 becomes the spell's new target
 GVG_092,battlecry,,,"Draw(1); If(LastDrawnIsMinion){Transform(lastDrawn, GVG_092t)}",,"Gnomish Experimenter - PayloadIsMinion is always FALSE in a battlecry (no payload), so it needs the drawn card read directly"
 CS2_034,heropower,,,"Damage(target, 1)",,Fireblast (Mage) - REQ_TARGET_TO_PLAY is printed, so Targeting demands the target

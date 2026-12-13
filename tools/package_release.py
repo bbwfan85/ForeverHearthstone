@@ -47,6 +47,8 @@ PRUNE = {
     "menu-pack-room.tga", "endturn-green.tga", "endturn-grey.tga", "endturn-yellow.tga",
     # hs-ribbon.tga ships again: the rank medal's banner (docs/45)
     "hs-ribbon-dark.tga", "menu-nav.tga", "card-digits.tga",
+    # the dissolve as a MaskTexture: nothing draws it (Signature.UNUSED, docs/55)
+    "fx-sheet-card_dissolve.tga",
 }
 # Files that are development material, not the addon.
 # Import reports, provenance notes and the art README are for whoever rebuilds
@@ -93,6 +95,13 @@ def convert(src, dst_base, jpeg):
     out = dst_base.with_suffix(".png")
     im.save(out, "PNG", optimize=True)
     return out
+
+
+def prune_registry(path):
+    """Drop every pruned sheet's line from a staged Client/FX/Flipbook.lua."""
+    lines = [ln for ln in path.read_text(encoding="utf-8").splitlines(keepends=True)
+             if not any(("Art\\\\" + p) in ln for p in PRUNE)]
+    path.write_text("".join(lines), encoding="utf-8", newline="")
 
 
 def rewrite_lua(text, renamed):
@@ -224,6 +233,9 @@ def main():
     lines = [ln for ln in ha.read_text(encoding="utf-8").splitlines(keepends=True)
              if not any(("Art\\" + p) in ln for p in PRUNE)]
     ha.write_text("".join(lines), encoding="utf-8")
+    # and the flipbook registry's: a pruned sheet is not in the shipped build
+    # (Client/FX/Flipbook.lua; the board falls back to its flat sprite)
+    prune_registry(out / "Client" / "FX" / "Flipbook.lua")
 
     decktile_hits = 0
     for lua in list(out.rglob("*.lua")) + [out / "ForeverHearthstone.toc"]:

@@ -12,7 +12,7 @@ DS1_175,aura,,,"Aura(friendly.beast!self, 1, 0)",,Timber Wolf - other Beasts
 EX1_393,enrage,,,"Aura(self, 3)",,Amani Berserker
 EX1_610,secret,PRE_ATTACK,PayloadTargetIsHero,"Damage(enemy.char, 2)",,Explosive Trap
 EX1_554,secret,PRE_ATTACK,not PayloadTargetIsHero and not BoardFull,"Summon(EX1_554t, 3)",,Snake Trap
-EX1_294,secret,AFTER_MINION_PLAYED,not BoardFull,CopyPrinted(payload),,Mirror Entity
+EX1_294,secret,AFTER_MINION_PLAYED,not BoardFull and PayloadEntityAlive,CopyPrinted(payload),,Mirror Entity - not on a minion already dying or gone
 NEW1_019,trigger,MINION_SUMMONED,PayloadSummonedByMe and not PayloadIsSelf,"Damage(enemy.char~1, 1)",,Knife Juggler
 EX1_604,trigger,DAMAGE_DEALT,PayloadIsMinion,"Buff(self, 1, 0)",,Frothing Berserker
 CS1_113,spell,,,TakeControl(target),,Mind Control

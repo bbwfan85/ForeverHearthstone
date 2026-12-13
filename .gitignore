@@ -11,3 +11,7 @@ __pycache__/
 
 # screenshot-tour runs: 50 full-resolution JPGs each (docs/39)
 tools/tour/
+
+# animated previews of the fx sprite sheets (docs/54); rebuilt by tools/build_fx_sheets.py
+tools/fx-sheets-preview/
+tools/fx-storyboards/

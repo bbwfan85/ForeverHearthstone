@@ -51,6 +51,9 @@ local Board = {}
 Board.__index = Board
 ns.Board = Board
 
+-- The motion's tunable numbers (Client/FX/Choreography.lua, docs/53).
+local function feel() return ns.Choreography and ns.Choreography.FEEL or {} end
+
 --[[ WHAT DRAWS OVER WHAT.
 
      The hand sits at the bottom of the window and the hero sits in the alcove
@@ -71,6 +74,35 @@ local HOVERED_LEVEL   = 120
      behind the portrait it was aimed at. Above the furniture and its secret
      pips; still under a hovered or dragged card. ]]
 local SPELL_LEVEL     = FURNITURE_LEVEL + 10
+--[[ EVERY CARD ITS OWN LEVEL (docs/55: the owner's "discard draw height
+     levels"). A card is one frame whose pieces -- frame, art, baked name and
+     text, gem, numbers -- are draw layers of that frame. Two cards at the SAME
+     frame level have those layers sorted together, so one card's name and
+     numbers land on top of its neighbour's frame ("FrWisplt"). So every card
+     that can overlap another gets a level of its own, from one function per
+     stack, and anything that lifts a card lifts the whole frame and puts it
+     back through that function:
+       hand             HAND_LEVEL + index, left to right; the hovered card on top
+       your minions     BOARD_LEVEL + index        their minions  FOE_BOARD_LEVEL + index
+       summoned early   PREVIEW_LEVEL + n          burning/discarded  BURN_LEVEL + n
+       mulligan         MULLIGAN_LEVEL + index ]]
+local BOARD_LEVEL, FOE_BOARD_LEVEL = 30, 40
+local PREVIEW_LEVEL, BURN_LEVEL, MULLIGAN_LEVEL = 50, 420, 300
+-- the discard rows: leftmost lowest, rightmost on top (yours +1..+10, theirs +11..+20)
+local DISCARD_LEVEL = 431
+Board.LEVELS = { HAND = HAND_LEVEL, HOVERED = HOVERED_LEVEL, BOARD = BOARD_LEVEL, FOE_BOARD = FOE_BOARD_LEVEL,
+  PREVIEW = PREVIEW_LEVEL, BURN = BURN_LEVEL, MULLIGAN = MULLIGAN_LEVEL, DISCARD = DISCARD_LEVEL }
+
+function Board:StackHand(wdg, i)
+  if not (wdg and wdg.frame and i) then return end
+  wdg.frame:SetFrameLevel(self.hoverIndex == i and HOVERED_LEVEL or (HAND_LEVEL + i))
+end
+function Board:StackMinion(wdg, side, i)
+  if not (wdg and wdg.frame and i) then return end
+  local level = (side == "foe" and FOE_BOARD_LEVEL or BOARD_LEVEL) + i
+  wdg.baseLevel = level
+  wdg.frame:SetFrameLevel(level)
+end
 
 -- ============================================================== construction
 
@@ -548,11 +580,15 @@ end
      still animating, which is what lets the OnUpdate go quiet. ]]
 function Board:TickFX(dt)
   self.shineAge = (self.shineAge or 0) + dt
+  --[[ A playable card's glow and a ready minion's ring BREATHE (docs/53):
+       one SetAlpha a widget a frame, the depth and rate in FEEL. ]]
+  local F = feel()
+  local breath = 1 - (F.GLOW_BREATH_DEPTH or 0.28) * (0.5 + 0.5 * math.sin(self.shineAge * (F.GLOW_BREATH_RATE or 2.2)))
   for _,w in ipairs(self.handWidgets or {}) do
-    w.glow:SetAlpha(0.9 + 0.1 * math.sin(self.shineAge * 2.4)^2)
+    w.glow:SetAlpha(breath)
   end
   for _,w in ipairs(self.myMinions or {}) do
-    w.glow:SetAlpha(0.9 + 0.1 * math.sin(self.shineAge * 2.4)^2)
+    w.glow:SetAlpha(breath)
   end
   for _, skull in ipairs(self.skulls) do skull:Hide() end
   local snap = self.snapshot or {}
@@ -582,25 +618,38 @@ function Board:TickFX(dt)
     W.Burst(self.particles, "arcane", p.x+(p.tx-p.x)*t, p.y+(p.ty-p.y)*t, t < 1 and 2 or 16, fxRandom)
     if t >= 1 then self:PresentImpact(); table.remove(self.projectiles, i) end
   end
-  for _, hit in ipairs(self.hitLabels) do
-    if hit.active then
-      hit.age = hit.age + dt
-      hit.frame:ClearAllPoints()
-      hit.frame:SetPoint("CENTER", self.frame, "BOTTOMLEFT", hit.x, hit.y + hit.age*30)
-      hit.frame:SetAlpha(math.max(0, 1-hit.age/1.1))
-      if hit.age >= 1.1 then hit.active = false; hit.frame:Hide() end
-    end
-  end
+  self:TickHits(dt)
+  if self.jolts and #self.jolts > 0 then self:TickJolts(dt) end
+  if self.pops and #self.pops > 0 then self:TickPops(dt) end
+  if self.punches and #self.punches > 0 then self:TickPunches(dt) end
   if self.bannerStart and self.banner:IsShown() then
-    -- Swell in over 0.2s, hold, then fade over the last 0.3s (turn banners).
     local age = GetTime() - self.bannerStart
-    local grow = math.max(0, math.min(1, age / 0.2))
-    local alpha = grow
     if self.bannerUntil then
-      alpha = math.min(alpha, math.max(0, (self.bannerUntil - GetTime()) / 0.3))
+      --[[ "YOUR TURN" SWEEPS ACROSS (docs/53): in from the left with an
+           overshoot, held, then away to the right as it fades. Offsets are in
+           the banner's own scale, as ShowBanner places it. ]]
+      local inT, outT = F.BANNER_IN_TIME or 0.28, F.BANNER_OUT_TIME or 0.26
+      local sweep = (F.BANNER_SWEEP or 0.35) * (self.frame:GetWidth() or 1280)
+      local v = math.max(0, math.min(1, age / inT))
+      local E = ns.Timeline and ns.Timeline.easing
+      local e = E and E.backOut(v, 1.4) or v
+      local x, alpha = -sweep * (1 - e), math.min(1, v * 2.5)
+      local left = self.bannerUntil - GetTime()
+      if left < outT then
+        local w = 1 - math.max(0, left) / outT
+        x, alpha = x + sweep * w * w, math.min(alpha, 1 - w)
+      end
+      local size = math.max(0.01, (self.bannerSize or 1) * (0.85 + 0.15 * math.min(1, e)))
+      self.banner:SetScale(size)
+      self.banner:ClearAllPoints()
+      self.banner:SetPoint("CENTER", self.frame, "CENTER", x / size, (self.bannerLift or 0) / size)
+      self.banner:SetAlpha(math.max(0, alpha))
+    else
+      -- a result swells in over 0.2s and stays
+      local grow = math.max(0, math.min(1, age / 0.2))
+      self.banner:SetScale(math.max(0.01, (self.bannerSize or 1) * (0.6 + 0.4 * (1 - (1 - grow) ^ 3))))
+      self.banner:SetAlpha(grow)
     end
-    self.banner:SetScale(math.max(0.01, (self.bannerSize or 1) * (0.6 + 0.4 * (1 - (1 - grow) ^ 3))))
-    self.banner:SetAlpha(alpha)
   end
   if self.resultStart and self.result:IsShown() then
     local now = GetTime()
@@ -618,6 +667,9 @@ function Board:TickFX(dt)
   end
   if self.shards and #self.shards > 0 then self:TickShards(dt) end
   if self.sprites and #self.sprites > 0 then self:TickSprites(dt) end
+  -- the sheets (docs/55): nothing is done here while none is up
+  if self.flips and #self.flips > 0 then self:TickFlips(dt) end
+  if self.tethers and #self.tethers > 0 then self:TickTethers(dt) end
   if self.resultSoundAt and GetTime() >= self.resultSoundAt then
     self.resultSoundAt = nil
     self.resultHandle = select(2, ns.Sounds.Play(self.resultSound)); self.resultSound = nil
@@ -695,18 +747,19 @@ function Board:TickFX(dt)
   if W.TickShake(self.shake, dt, fxRandom) then busy = true end
   if W.TickParticles(self.particles, dt) > 0 then busy = true end
 
-  local keep = {}
-  for _, t in ipairs(self.tweens) do
-    if W.TickTween(t, dt, function(widget, r)
-      cardApplyRect(widget, r)
-    end) then
-      keep[#keep + 1] = t
+  -- in place, no table or closure a frame: most frames have no tween at all
+  local tweens, n = self.tweens, 0
+  for i = 1, #tweens do
+    local t = tweens[i]
+    if W.TickTween(t, dt, cardApplyRect) then
+      n = n + 1; tweens[n] = t
       busy = true
     end
   end
-  self.tweens = keep
+  for i = #tweens, n + 1, -1 do tweens[i] = nil end
   if self.mulliganDealAt and self:TickMulliganDeal() then busy = true end
   if self.puffs and self:TickPuffs(dt) then busy = true end
+  if self.crystalPops and #self.crystalPops > 0 and self:TickCrystals(dt) then busy = true end
   self:TickThinking()
   if self.foeHover and GetTime() - self.foeHover.at > 3 then self:ClearOpponentHover() end
   if self.burns and #self.burns > 0 and self:TickBurns(dt) then busy = true end
@@ -745,10 +798,14 @@ end
      place, so drawing a card made the whole hand jump. Hearthstone's hand
      slides apart to make room, and that motion is most of the difference
      between "a card game" and "a table of rectangles". ]]
-function Board:PlaceCard(widget, r, animate)
+--[[ The board's minions close up after a death over FEEL.REFLOW_TIME,
+     easing in; the hand keeps its quicker slide (docs/53). ]]
+local function cubicOut(v) local f = 1 - v; return 1 - f * f * f end
+function Board:PlaceCard(widget, r, animate, reflow)
   local from = widget.rect
   if animate and from and (from.x ~= r.x or from.y ~= r.y or from.w ~= r.w) then
-    self.tweens[#self.tweens + 1] = W.NewTween(widget, from, r, 0.16)
+    self.tweens[#self.tweens + 1] = W.NewTween(widget, from, r,
+      reflow and (feel().REFLOW_TIME or 0.22) or 0.16, cubicOut)
     widget.rect = r
     return
   end
@@ -760,12 +817,48 @@ end
 --[[ Feed a snapshot of the game. Deliberately a SNAPSHOT, not the live game
      object: the UI must not be able to mutate engine state, and a snapshot is
      also what arrives over the wire for the spectator view. ]]
-function Board:PresentImpact(snap)
+--[[ `maxSeq`: show the numbers only UP TO that event. A Secret's damage is
+     shown when the Secret is (Director:PlanSecrets), so the action's own
+     impact, which comes first, must not show it early. nil shows them all. ]]
+--[[ `noJolt`: an attack knocks its two combatants back itself, and its two
+     blows are one exchange -- so no generic knock-back and no ripple. Any
+     other batch of hits (an area spell, a Secret's volley) RIPPLES: each
+     target's number lands FEEL.AREA_STAGGER after the one to its left, and
+     what was hit is knocked back as its number lands (Board:Jolt). ]]
+local function setHealth(widget, event)
+  local healthLabel=widget.hp or widget.health
+  healthLabel:SetText(tostring(math.max(0,event.healthAfter)))
+  healthLabel:SetTextColor(1,event.heal and 1 or .3,event.heal and 1 or .3,1)
+  if widget.armor then
+    widget.armor:SetText((event.armorAfter or 0)>0 and tostring(event.armorAfter) or "")
+    if (event.armorAfter or 0)>0 then widget.armorBadge:Show() else widget.armorBadge:Hide() end
+  end
+end
+
+--[[ `onlySeq`: present that one event and nothing else -- a per-target beat a
+     signature re-timed out of the engine's order (Lightning Storm's shuffled
+     strikes) shows only its own number, and the others keep theirs for their
+     own beats. What has been shown is remembered by seq, so a number is never
+     shown twice nor skipped because a later one went first. ]]
+function Board:PresentImpact(snap, maxSeq, noJolt, onlySeq)
   snap = snap or self.pendingSnapshot
   local previous = self.snapshot
   if not snap or not previous or not self.L then return end
+  local batch
+  local shown = self.shownSeqs
+  if not shown or shown.base ~= (previous.eventSeq or 0) then
+    shown = { base = previous.eventSeq or 0 }
+    self.shownSeqs = shown
+  end
   for _, event in ipairs(snap.presentationEvents or {}) do
-    if event.seq > math.max(previous.eventSeq or 0, self.presentedEventSeq or 0) then
+    if maxSeq and event.seq > maxSeq then break end
+    local fresh
+    if shown.any then fresh = event.seq > (previous.eventSeq or 0) and not shown[event.seq]
+    else fresh = event.seq > math.max(previous.eventSeq or 0, self.presentedEventSeq or 0) end
+    if fresh and onlySeq and event.seq ~= onlySeq then fresh = false end
+    if fresh then
+      shown[event.seq] = true
+      if onlySeq then shown.any = true end
       local r, widget
       if event.targetId == previous.heroId then r,widget = self.L.hero,self.hero
       elseif event.targetId == previous.foeHeroId then r,widget = self.L.foeHero,self.foeHero
@@ -790,17 +883,44 @@ function Board:PresentImpact(snap)
             ns.Sounds.PlayHero(hero.cardId, "no_cards", true)
           end
         end
-      elseif r then self:ShowHit(r, event.amount, event.heal) end
-      if widget and event.healthAfter ~= nil then
-        local healthLabel=widget.hp or widget.health
-        healthLabel:SetText(tostring(math.max(0,event.healthAfter)))
-        healthLabel:SetTextColor(1,event.heal and 1 or .3,event.heal and 1 or .3,1)
-        if widget.armor then
-          widget.armor:SetText((event.armorAfter or 0)>0 and tostring(event.armorAfter) or "")
-          if (event.armorAfter or 0)>0 then widget.armorBadge:Show() else widget.armorBadge:Hide() end
-        end
-      end
-      self.presentedEventSeq = event.seq
+        if widget and event.healthAfter ~= nil then setHealth(widget, event) end
+        -- fatigue reads as its own blow: the hero is knocked by the empty deck
+        if widget and not noJolt then self:Jolt(widget, event.amount) end
+      elseif r then
+        batch = batch or {}
+        batch[#batch + 1] = { event = event, r = r, widget = widget }
+      elseif widget and event.healthAfter ~= nil then setHealth(widget, event) end
+      self.presentedEventSeq = math.max(self.presentedEventSeq or 0, event.seq)
+    end
+  end
+  if not batch then return end
+  -- the ripple's order: each distinct target, left to right
+  local xs = {}
+  if not noJolt then
+    for _, item in ipairs(batch) do
+      local cx = item.r.x + item.r.w / 2
+      local seen = false
+      for _, x in ipairs(xs) do if x == cx then seen = true; break end end
+      if not seen then xs[#xs + 1] = cx end
+    end
+    table.sort(xs)
+  end
+  local stagger = #xs > 1 and (feel().AREA_STAGGER or 0.06) or 0
+  for _, item in ipairs(batch) do
+    local delay = 0
+    if stagger > 0 then
+      local cx = item.r.x + item.r.w / 2
+      for rank, x in ipairs(xs) do if x == cx then delay = (rank - 1) * stagger; break end end
+    end
+    local event, widget = item.event, item.widget
+    -- what this blow kills breaks where it stands (Cho's deathBeat): no spring
+    local dying = event.healthAfter ~= nil and event.healthAfter <= 0
+    local hit = self:ShowHit(item.r, event.amount, event.heal, delay,
+      (not noJolt and not event.heal and not dying) and widget or nil)
+    if widget and event.healthAfter ~= nil then
+      -- the number changes when its splat lands, not before
+      if hit and delay > 0 then hit.health, hit.healthWidget, hit.healthGen = event, widget, widget.gen
+      else setHealth(widget, event) end
     end
   end
 end
@@ -909,6 +1029,7 @@ function Board:SetSnapshot(snap)
       self.banner.text:SetText("YOUR TURN")
       self:ShowBanner(1, 1.6, 0)
       ns.Sounds.Play("your_turn")
+      self:PopCrystals(snap.mana or 0)
     else
       self.banner:Hide(); self.bannerUntil = nil
     end
@@ -925,8 +1046,40 @@ end
      flew from the DECK, which read as an unrelated overdraw: now the minion
      lifts off the board face up, as its card, and burns. ]]
 Board.BURN_FLY, Board.BURN_HOLD, Board.BURN_FADE = 0.45, 1.1, 0.8
-function Board:BurnCard(cardId, mine, delay, from)
+
+--[[ WHERE A CARD IS HELD UP TO BE READ, as a fraction of the board's height.
+     The opponent's played card sits at the left of the table between the two
+     boards (Hearthstone's spot for it); a revealed Secret sits beside its
+     owner's hero, past the weapon slot, so it reads as coming from there. ]]
+Board.SHOWCASE_HEIGHT, Board.REVEAL_HEIGHT = 0.34, 0.32
+function Board:ShowcaseRect(mine)
+  local H0, W0 = self.frame:GetHeight(), self.frame:GetWidth()
+  local ch = math.floor(H0 * Board.SHOWCASE_HEIGHT)
+  local cw = math.floor(ch * Layout.design.CARD_W_OVER_H)
+  -- just right of the history column, so the last few plays stay readable
+  local slot = self.L and self.L.historySlots and self.L.historySlots[1]
+  local x = slot and (slot.x + slot.w + 10) or W0 * 0.10
+  local cy = H0 * (mine == false and 0.56 or 0.44)
+  return { x = x, y = cy - ch / 2, w = cw, h = ch }
+end
+function Board:SecretRevealRect(side)
+  local H0 = self.frame:GetHeight()
+  local ch = math.floor(H0 * Board.REVEAL_HEIGHT)
+  local cw = math.floor(ch * Layout.design.CARD_W_OVER_H)
+  local L = self.L
+  local hero = side == "foe" and L.foeHero or L.hero
+  local beside = (side == "foe" and L.foeWeapon or L.weapon) or hero
+  local x = math.max(4, beside.x - 12 - cw)
+  local cy = hero.y + hero.h / 2
+  cy = math.max(ch / 2 + 8, math.min(H0 - ch / 2 - 8, cy))
+  return { x = x, y = cy - ch / 2, w = cw, h = ch }
+end
+
+function Board:BurnCard(cardId, mine, delay, from, profile)
   if not (self.L and self.resolver and cardId) then return end
+  -- never a hero or a hero power shown as a card (docs/55)
+  local Cho = ns.Choreography
+  if Cho and Cho.IsCardId and not Cho.IsCardId(cardId) then return end
   self.burns = self.burns or {}
   self.burnPool = self.burnPool or {}
   local w
@@ -941,7 +1094,12 @@ function Board:BurnCard(cardId, mine, delay, from)
   local deck = mine and self.L.deck or self.L.foeDeck
   local to = { x = W0 * 0.66 - cw / 2, y = mine and H0 * 0.22 or H0 * 0.62, w = cw, h = ch }
   w.burning = true
-  w.frame:SetFrameLevel(420)
+  if not (profile and profile.row) then
+    -- its own level: cards burning at once never interleave (a discard row's
+    -- levels are its positions' instead: Board:LayoutDiscardRow)
+    self.burnSeq = ((self.burnSeq or 0) % 8) + 1
+    w.frame:SetFrameLevel(BURN_LEVEL + self.burnSeq)
+  end
   w.art:SetVertexColor(1, 1, 1, 1)
   local start = from or deck
   start = { x = start.x, y = start.y, w = start.w, h = start.h }
@@ -950,32 +1108,127 @@ function Board:BurnCard(cardId, mine, delay, from)
   -- a bounced minion waits its turn to burn where it stood, never a gap
   w.frame:SetAlpha(1); w.frame:SetShown(from and true or false)
   self.burns[#self.burns + 1] = { w = w, age = -(delay or 0), from = start,
-                                  to = to, mine = mine, bounced = from and true or nil }
+                                  to = to, mine = mine, bounced = from and true or nil,
+                                  fly = profile and profile.fly or Board.BURN_FLY,
+                                  hold = profile and profile.hold or Board.BURN_HOLD,
+                                  fade = profile and profile.fade or Board.BURN_FADE,
+                                  speed = profile and profile.speed or 1, discard = profile and true or nil,
+                                  row = profile and profile.row or nil, key = profile and profile.key or nil }
+end
+
+--[[ THE DISCARD ROW (docs/55: "the z levels ... should probably be left most
+     to the right"). Every card being discarded on one side, laid out together
+     whenever one joins: in a stable order (your cards by the hand slot each
+     left, left to right; theirs in the order they went), one row at one
+     height centred over that hand, spread across the table before they are
+     made to overlap -- and, when they must, overlapping no more than leaves
+     each card's cost gem and the start of its name showing (cards shrink a
+     little for a long row). Each card's level is its INDEX IN THE ROW,
+     leftmost lowest, rightmost on top, the way a hand fans. ]]
+Board.DISCARD_SHOW = 0.46        -- of a card's width left showing when the row overlaps
+Board.DISCARD_MIN_SCALE = 0.72   -- a long row shrinks its cards no further than this
+function Board:LayoutDiscardRow(mine)
+  local L = self.L
+  if not L then return end
+  local row = {}
+  for _, b in ipairs(self.burns or {}) do
+    if b.row and b.w.burning and (b.mine and true or false) == (mine and true or false) then row[#row + 1] = b end
+  end
+  table.sort(row, function(p, q) return (p.key or 0) < (q.key or 0) end)
+  local n = #row
+  if n == 0 then return end
+  local H0, W0 = self.frame:GetHeight(), self.frame:GetWidth()
+  local ch = math.floor(H0 * 0.30); local cw = math.floor(ch * Layout.design.CARD_W_OVER_H)
+  local field = L.field or { x = W0 * 0.1, w = W0 * 0.8 }
+  local avail = field.w * 0.96
+  local slots = mine and L.handSlots or L.foeHandSlots
+  local first, last = slots and slots[1], slots and slots[#slots]
+  local cx = (first and last) and (first.x + last.x + last.w) / 2 or (field.x + field.w / 2)
+  local s, step = 1, cw * 1.06                       -- apart, when there is room
+  if n > 1 and cw + (n - 1) * step > avail then
+    step = (avail - cw) / (n - 1)
+    local least = cw * Board.DISCARD_SHOW
+    if step < least then
+      s = math.max(Board.DISCARD_MIN_SCALE, avail / (cw * (1 + Board.DISCARD_SHOW * (n - 1))))
+      step = cw * s * Board.DISCARD_SHOW
+    end
+  end
+  local w, h = cw * s, ch * s
+  local total = w + (n - 1) * step
+  -- kept on the table: the row's centre moves in rather than run off an edge
+  cx = math.max(field.x + total / 2, math.min(field.x + field.w - total / 2, cx))
+  local y = (mine and H0 * 0.30 or H0 * 0.52) + (ch - h) / 2
+  for i, b in ipairs(row) do
+    b.to = { x = cx - total / 2 + (i - 1) * step, y = y, w = w, h = h }
+    b.placed = nil
+    b.w.frame:SetFrameLevel(DISCARD_LEVEL + (mine and 0 or 10) + i)   -- each side its own block
+  end
+end
+
+--[[ A DISCARDED CARD (Soulfire, Doomguard, Deathwing...): the card itself,
+     face up for both players -- a discard is public -- rising from the hand
+     it left, held a moment to be read, and burning away, on the
+     presentation's clock (FEEL.DISCARD_*), so it is gone when the beat that
+     showed it ends. Several at once stand side by side, not on top of one
+     another. ]]
+function Board:Discard(cardId, mine, entityId)
+  local L = self.L
+  if not L then return end
+  --[[ FROM ITS OWN PLACE IN THE HAND: your card is found by identity and
+       leaves its slot (the hand closes up when it is next laid out); theirs
+       is face down and anonymous, so it leaves the middle of their hand. ]]
+  local from
+  if mine and entityId then
+    for _, w in ipairs(self.handWidgets or {}) do
+      if w.handIdentity == entityId and w.rect then from = w.rect; w.frame:Hide() end
+    end
+  end
+  if not from then
+    local slots = mine and L.handSlots or L.foeHandSlots
+    from = slots and slots[math.max(1, math.ceil(#slots / 2))] or (mine and L.hero or L.foeHero)
+  end
+  -- its place in the row: the hand slot it left (yours), the order it went (theirs)
+  self.discardSeq = (self.discardSeq or 0) + 1
+  local key = self.discardSeq
+  if mine and entityId then
+    for i, w in ipairs(self.handWidgets or {}) do if w.handIdentity == entityId then key = i end end
+  end
+  local F = feel()
+  self:BurnCard(cardId, mine, 0, from, { fly = F.DISCARD_FLY or 0.25, hold = F.DISCARD_HOLD or 0.45,
+    fade = F.DISCARD_FADE or 0.5, speed = self.fxSpeed or 1, row = true, key = key })
+  self:LayoutDiscardRow(mine)
 end
 
 function Board:TickBurns(dt)
   local alive = {}
   for _, b in ipairs(self.burns) do
-    b.age = b.age + dt
+    b.age = b.age + dt * (b.speed or 1)
     local w = b.w
+    local FLY, HOLD, FADE = b.fly or Board.BURN_FLY, b.hold or Board.BURN_HOLD, b.fade or Board.BURN_FADE
     if b.age >= 0 then
       w.frame:Show()
       if not b.sounded then b.sounded = true; ns.Sounds.Play("card_deal") end
-      if b.age < Board.BURN_FLY then
-        local p = b.age / Board.BURN_FLY
+      if b.age < FLY then
+        local p = b.age / FLY
         local e = 1 - (1 - p) * (1 - p)
         local f, t = b.from, b.to
         cardApplyRect(w, { x = f.x + (t.x - f.x) * e, y = f.y + (t.y - f.y) * e,
                            w = f.w + (t.w - f.w) * e, h = f.h + (t.h - f.h) * e })
         if w.faceDown and p > 0.5 then W.SetFaceDown(w, false) end
-      elseif b.age < Board.BURN_FLY + Board.BURN_HOLD then
+      elseif b.age < FLY + HOLD then
         if w.faceDown then W.SetFaceDown(w, false) end
         if not b.placed then b.placed = true; cardApplyRect(w, b.to) end
       else
-        local p = (b.age - Board.BURN_FLY - Board.BURN_HOLD) / Board.BURN_FADE
+        local p = (b.age - FLY - HOLD) / FADE
         if not b.lit then
           b.lit = true
           ns.Sounds.Play("card_burn")
+          -- its burning edge climbs the card as it goes (card_dissolve_edge)
+          local r = b.to
+          local FB = ns.Flipbook
+          local edge = self:SpawnFlip({ sheet = "card_dissolve_edge", x = r.x + r.w / 2, y = r.y + r.h / 2, w = r.w, h = r.h,
+            rate = FB and FB.RateFor("card_dissolve_edge", FADE) or 1, owner = w, top = true })
+          if edge then edge.speed = b.speed or 1 end   -- on the burn's own clock
         end
         -- scorch towards ember orange then char, shrinking into the flames
         local r = b.to
@@ -1002,7 +1255,20 @@ function Board:AnimateDraw(widget, deck, identity, duration)
     if self.tweens[i].w == widget then table.remove(self.tweens,i) end
   end
   cardApplyRect(widget,from)
-  local tween = W.NewTween(widget,from,to,duration or 0.5)
+  --[[ A DRAWN CARD ARCS out of the deck toward the middle of the table and
+       turns face up on the way into the hand; theirs arcs the other way and
+       stays face down (docs/53). Not when it is re-attached part-way by a
+       relayout: it carries on from where it is. ]]
+  local arc, flip = nil, nil
+  if not (identity and identity.silent) then
+    local H0 = self.frame:GetHeight() or 720
+    arc = (identity and identity.foeIndex and -1 or 1) * H0 * 0.06
+    if not (identity and identity.foeIndex) then
+      W.SetFaceDown(widget, true); flip = 0.4
+    end
+  end
+  local tween = W.NewTween(widget,from,to,duration or 0.5,
+    ns.Timeline and ns.Timeline.Ease("cubicInOut") or nil, arc, flip)
   tween.draw = identity
   -- a draw is heard, as in Hearthstone (once per card, not on re-attach) --
   -- but three cards drawn at once are one sound, not three stacked
@@ -1014,8 +1280,16 @@ function Board:AnimateDraw(widget, deck, identity, duration)
   self.tweens[#self.tweens+1] = tween
 end
 
-function Board:ShowHit(r, amount, heal)
+--[[ HEARTHSTONE'S SPLAT (docs/53): the number POPS in with an overshoot,
+     holds where it can be read, then fades -- a bigger hit, a bigger splat.
+     Splats landing on top of one another are pushed apart (stacked upward)
+     so three hits at once stay three readable numbers. `delay` holds it back
+     (an area spell's ripple); `jolt` is the widget that was hit, knocked
+     back as the number lands (Board:Jolt). Timed by the presentation's
+     speed, like everything else it shows. Returns the splat. ]]
+function Board:ShowHit(r, amount, heal, delay, jolt)
   if not amount or amount <= 0 then return end
+  local F = feel()
   local slot
   for _, item in ipairs(self.hitLabels) do if not item.active then slot = item; break end end
   if not slot then
@@ -1029,20 +1303,264 @@ function Board:ShowHit(r, amount, heal)
     label:SetPoint("CENTER"); W.ApplyStyle(label, "number", nil, 28)
     slot = {frame=frame, label=label, background=background}; self.hitLabels[#self.hitLabels+1] = slot
   end
-  slot.active, slot.age, slot.x, slot.y = true, 0, r.x+r.w/2, r.y+r.h/2
+  slot.active, slot.age, slot.x, slot.y = true, -(delay or 0), r.x+r.w/2, r.y+r.h/2
+  slot.speed = self.fxSpeed or 1
+  slot.jolt, slot.joltGen, slot.amount = jolt, jolt and jolt.gen, amount
+  slot.health, slot.healthWidget, slot.healthGen = nil, nil, nil
   slot.label:SetText((heal and "+" or "-") .. tostring(amount))
   slot.label:SetTextColor(1, 1, 1, 1)
   -- Hearthstone's own damage starburst and healing bloom.
   slot.background:SetTexture(ART .. (heal and "healing" or "damage") .. ".tga")
   slot.background:SetVertexColor(1, 1, 1, 1)
   local size = math.max(40, math.min(80, self.frame:GetHeight()*0.075))
+  size = size * (1 + math.min(F.SPLAT_MAX_GROW or 0.55, (F.SPLAT_PER_DAMAGE or 0.06) * math.max(0, amount - 1)))
+  slot.size = size
+  -- pushed clear of any splat it would land on, stacking upward
+  local apart = size * (F.SPLAT_SEPARATION or 0.6)
+  for _ = 1, 4 do
+    local moved = false
+    for _, other in ipairs(self.hitLabels) do
+      if other ~= slot and other.active and other.age < (F.SPLAT_POP_TIME or 0.16) + (F.SPLAT_HOLD or 0.85) then
+        local dx, dy = slot.x - other.x, slot.y - other.y
+        local need = (apart + (other.size or size) * (F.SPLAT_SEPARATION or 0.6)) / 2
+        if dx * dx + dy * dy < need * need then
+          slot.y = other.y + need
+          slot.x = slot.x + (dx >= 0 and 1 or -1) * need * 0.25
+          moved = true
+        end
+      end
+    end
+    if not moved then break end
+  end
   slot.frame:SetSize(size,size)
   -- the digit grows with the splat, under Hearthstone's heavy edge (docs/39)
   W.ApplyStyle(slot.label, "gemDigit", nil, math.floor(size * 0.46))
   slot.label:SetTextColor(1, 1, 1, 1)
+  local s0 = (delay or 0) > 0 and 1 or (F.SPLAT_POP_FROM or 0.35)
+  slot.frame:SetScale(s0)
   slot.frame:ClearAllPoints()
-  slot.frame:SetPoint("CENTER", self.frame, "BOTTOMLEFT", slot.x, slot.y)
-  slot.frame:SetAlpha(1); slot.frame:Show()
+  slot.frame:SetPoint("CENTER", self.frame, "BOTTOMLEFT", slot.x / s0, slot.y / s0)
+  slot.frame:SetAlpha(1)
+  slot.shown = not (delay and delay > 0)
+  if slot.shown then
+    slot.frame:Show()
+    if jolt then self:Jolt(jolt, amount) end
+  else slot.frame:Hide() end
+  return slot
+end
+
+--[[ THE SPLAT'S LIFE: pop (backOut from SPLAT_POP_FROM), hold, fade -- and
+     a delayed one appears, sets its number and knocks its target back when
+     its moment comes. ]]
+function Board:TickHits(dt)
+  local F = feel()
+  local pop, hold, fade = F.SPLAT_POP_TIME or 0.16, F.SPLAT_HOLD or 0.85, F.SPLAT_FADE or 0.35
+  local life = pop + hold + fade
+  local E = ns.Timeline and ns.Timeline.easing
+  for _, hit in ipairs(self.hitLabels) do
+    if hit.active then
+      hit.age = hit.age + dt * (hit.speed or 1)
+      if hit.age >= 0 then
+        if not hit.shown then
+          hit.shown = true
+          hit.frame:Show()
+          local w = hit.healthWidget
+          if w and w.gen == hit.healthGen then setHealth(w, hit.health) end
+          hit.health, hit.healthWidget = nil, nil
+          if hit.jolt and hit.jolt.gen == hit.joltGen then self:Jolt(hit.jolt, hit.amount) end
+        end
+        local s = 1
+        if hit.age < pop then
+          local v = hit.age / pop
+          s = (F.SPLAT_POP_FROM or 0.35) + (1 - (F.SPLAT_POP_FROM or 0.35))
+              * (E and E.backOut(v, F.SPLAT_OVERSHOOT or 2.2) or v)
+        end
+        s = math.max(0.05, s)
+        local rise = (F.SPLAT_RISE or 10) * math.min(1, hit.age / life)
+        hit.frame:SetScale(s)
+        hit.frame:ClearAllPoints()
+        hit.frame:SetPoint("CENTER", self.frame, "BOTTOMLEFT", hit.x / s, (hit.y + rise) / s)
+        hit.frame:SetAlpha(hit.age > pop + hold and math.max(0, 1 - (hit.age - pop - hold) / fade) or 1)
+        if hit.age >= life then
+          hit.active = false; hit.frame:Hide(); hit.frame:SetScale(1)
+          hit.jolt = nil
+        end
+      end
+    end
+  end
+end
+
+--[[ WHAT IS HIT IS KNOCKED BACK (docs/53): away from the middle of the
+     table, held there for the hit-stop (FEEL.JOLT_HOLD), then sprung home.
+     It moves the widget's anchor only -- one SetPoint a frame -- and lets go
+     the moment a layout reissues the widget (its generation changes), so it
+     can never leave anything off its slot. ]]
+function Board:Jolt(widget, amount)
+  local r = widget and widget.rect
+  if not (r and widget.frame) then return end
+  local F = feel()
+  local u = math.max(0.6, math.min(1.8, (self.frame:GetHeight() or 720) / 720))
+  local px = math.min(F.JOLT_MAX or 18, (F.JOLT_PX or 7) + (F.JOLT_PER_DAMAGE or 1) * (amount or 1)) * u
+  self.jolts = self.jolts or {}
+  local j
+  for _, q in ipairs(self.jolts) do if q.w == widget then j = q; break end end
+  if not j then
+    for _, q in ipairs(self.jolts) do if not q.active then j = q; break end end
+    if not j then j = {}; self.jolts[#self.jolts + 1] = j end
+  end
+  local mid = (self.frame:GetHeight() or 720) / 2
+  j.w, j.gen, j.active, j.age, j.px = widget, widget.gen, true, 0, px
+  -- a signature's heavy blow holds it longer (Board:HoldNextJolt), once
+  j.hold = self.nextJoltHold or F.JOLT_HOLD or 0.06
+  self.nextJoltHold = nil
+  j.dir = (r.y + r.h / 2) >= mid and 1 or -1
+  j.speed = self.fxSpeed or 1
+  self:TickJolts(0)
+end
+
+--[[ A MINION APPEARING POPS IN (docs/53): from FEEL.POP_IN_FROM of its size
+     with an overshoot, out of a puff of table dust -- a token, a summon, a
+     copy. Grown with SetScale about its middle (anchor offsets count in the
+     frame's own scale, hence the division); let go, at its true size, the
+     moment a layout reissues it. `from` overrides the start (a Taunt gained
+     is a smaller swell). ]]
+function Board:PopIn(widget, r, from)
+  if not (widget and widget.frame and r) then return end
+  local F = feel()
+  self.pops = self.pops or {}
+  local p
+  for _, q in ipairs(self.pops) do if not q.active then p = q; break end end
+  if not p then p = {}; self.pops[#self.pops + 1] = p end
+  p.w, p.gen, p.active, p.age = widget, widget.gen, true, 0
+  p.from, p.speed = from or F.POP_IN_FROM or 0.55, self.fxSpeed or 1
+  if not from then self:Puff(r.x + r.w / 2, r.y + r.h * 0.4, r.w * 1.2) end
+  self:TickPops(0)
+end
+
+function Board:TickPops(dt)
+  local any = false
+  local F = feel()
+  local dur = F.POP_IN_TIME or 0.22
+  local E = ns.Timeline and ns.Timeline.easing
+  for _, p in ipairs(self.pops or {}) do
+    if p.active then
+      local w = p.w
+      local fr = w.frame
+      if w.gen ~= p.gen or not w.rect then
+        fr:SetScale(1); p.active, p.w = false, nil
+      else
+        p.age = p.age + dt * (p.speed or 1)
+        local v = math.min(1, p.age / dur)
+        local s = math.max(0.05, p.from + (1 - p.from) * (E and E.backOut(v, 2.4) or v))
+        if v >= 1 then s = 1 end
+        local r = w.rect
+        local fw, fh = r.w + 2 * (w.padX or 0), r.h + 2 * (w.padY or 0)
+        fr:SetScale(s)
+        fr:ClearAllPoints()
+        fr:SetPoint("BOTTOMLEFT", self.frame, "BOTTOMLEFT",
+          (r.x - (w.padX or 0) + fw * (1 - s) / 2) / s, (r.y - (w.padY or 0) + fh * (1 - s) / 2) / s)
+        if p.from < 0.8 then fr:SetAlpha(math.min(1, v * 3)) end
+        if v >= 1 then p.active, p.w = false, nil else any = true end
+      end
+    end
+  end
+  return any
+end
+
+--[[ A NUMBER THAT CHANGED PUNCHES (docs/53): an attack or health that went
+     up swells green, one that went down swells red, and settles. The digits
+     are re-laid out only when the swell moves by a visible step, never every
+     frame; the colour the card's stats gave it comes back at the end. ]]
+function Board:Punch(widget, number, up)
+  if not (widget and number and number.SetFont and number.font) then return end
+  self.punches = self.punches or {}
+  local p
+  for _, q in ipairs(self.punches) do if q.n == number then p = q; break end end
+  if not p then
+    for _, q in ipairs(self.punches) do if not q.active then p = q; break end end
+    if not p then p = {}; self.punches[#self.punches + 1] = p end
+    p.font, p.size, p.flags = number.font[1], number.font[2], number.font[3]
+    local c = number.colour or { 1, 1, 1, 1 }
+    p.colour = { c[1], c[2], c[3], c[4] or 1 }
+  end
+  p.w, p.n, p.gen, p.active, p.age, p.step = widget, number, widget.gen, true, 0, -1
+  p.up, p.speed = up, self.fxSpeed or 1
+  if up then number:SetTextColor(0.40, 1, 0.45, 1) else number:SetTextColor(1, 0.35, 0.30, 1) end
+end
+
+function Board:TickPunches(dt)
+  local any = false
+  local F = feel()
+  local dur, amount = F.STAT_PUNCH_TIME or 0.30, F.STAT_PUNCH or 0.35
+  for _, p in ipairs(self.punches or {}) do
+    if p.active then
+      if p.w.gen ~= p.gen then
+        p.active, p.w, p.n = false, nil, nil            -- relaid out: its numbers are fresh
+      else
+        p.age = p.age + dt * (p.speed or 1)
+        local v = math.min(1, p.age / dur)
+        -- up fast, down slow
+        local k = v < 0.2 and (v / 0.2) or (1 - (v - 0.2) / 0.8) ^ 2
+        local step = math.floor(k * amount / 0.05 + 0.5)
+        if step ~= p.step then
+          p.step = step
+          p.n:SetFont(p.font, p.size * (1 + step * 0.05), p.flags)
+        end
+        if v >= 1 then
+          p.n:SetFont(p.font, p.size, p.flags)
+          local c = p.colour
+          p.n:SetTextColor(c[1], c[2], c[3], c[4])
+          p.active, p.w, p.n = false, nil, nil
+        else any = true end
+      end
+    end
+  end
+  return any
+end
+
+--[[ DIVINE SHIELD BREAKING: a gold ring bursting off the minion and a
+     scatter of gold, where its bubble was. ]]
+function Board:ShieldBreak(r)
+  local cx, cy = r.x + r.w / 2, r.y + r.h / 2
+  self:SpawnSprite({ school = "holy", shape = "ring", x0 = cx, y0 = cy, x1 = cx, y1 = cy, dur = 0.35,
+    s0 = r.w * 1.1, s1 = r.w * 2.0, fade = "out" })
+  self:SpawnSprite({ school = "holy", x0 = cx, y0 = cy, x1 = cx, y1 = cy, dur = 0.25,
+    s0 = r.w * 0.9, s1 = r.w * 1.3, fade = "out", alpha = 0.7 })
+  W.Burst(self.particles, "burst_gold", cx, cy, 16, fxRandom)
+  -- the bubble cracks and its facets fly (shield_break, docs/55)
+  self:Sheet("shield_break", cx, cy, { size = 1.1 * r.w / self:MinionW(), tint = "holy", shade = true })
+  self:FXSound("fx_shatter")
+end
+
+function Board:TickJolts(dt)
+  local any = false
+  local F = feel()
+  local hold, back = F.JOLT_HOLD or 0.06, F.JOLT_BACK_TIME or 0.24
+  local E = ns.Timeline and ns.Timeline.easing
+  for _, j in ipairs(self.jolts or {}) do
+    if j.active then
+      local w = j.w
+      if w.gen ~= j.gen or not w.rect then
+        j.active, j.w = false, nil          -- reissued by a layout: it is not ours now
+      else
+        j.age = j.age + dt * (j.speed or 1)
+        local off
+        local hold = j.hold or hold
+        if j.age < hold then off = j.px
+        else
+          local v = math.min(1, (j.age - hold) / back)
+          off = j.px * (1 - (E and E.springOut(v, 2.2, 6) or v))
+          if v >= 1 then off = 0; j.active = false end
+        end
+        local r = w.rect
+        w.frame:ClearAllPoints()
+        w.frame:SetPoint("BOTTOMLEFT", self.frame, "BOTTOMLEFT", r.x - (w.padX or 0),
+                         r.y - (w.padY or 0) + off * j.dir)
+        if j.active then any = true else j.w = nil end
+      end
+    end
+  end
+  return any
 end
 
 -- Show the medallion at `size` (of the board-relative base) for `duration`
@@ -1523,52 +2041,115 @@ end
      fx-spark), tinted the school's colour. `rot` turns it (radians), `spin`
      keeps turning it, `orient` points it along its flight, `flicker` makes
      it strobe (lightning) and `alpha` dims it (a soft halo under a core). ]]
+--[[ THE MOTION PASS (docs/53) added to a sprite:
+       `ease`   > 1 makes it ACCELERATE along its flight (a projectile thrown,
+                not slid); its arrival time is unchanged
+       `trail`  leaves a short wake of fading copies of itself (pooled, at
+                most FEEL.TRAIL_MAX each) as well as its school's sparks
+     and every sprite runs at the presentation's speed (Board.fxSpeed, set by
+     Main:RunPlans), so a sped-up action's projectile still lands on the
+     beat its choreography expects. MAX_SPRITES caps what is on screen; only
+     decoration (a trail's copies) is ever refused -- never a sprite that
+     lands something. ]]
+Board.MAX_SPRITES = 96
+
 function Board:SpawnSprite(o)
   self.sprites = self.sprites or {}
   self.spritePool = self.spritePool or {}
+  if o.ghost and #self.sprites >= Board.MAX_SPRITES then return nil end
   local t = table.remove(self.spritePool) or self.spellLayer:CreateTexture(nil, "OVERLAY", nil, 4)
   t:SetTexture(ART .. "fx-" .. (o.shape or o.school or "orb") .. ".tga")
   t:SetBlendMode("ADD")
-  local c = o.shape and ns.SpellFX and ns.SpellFX.COLOURS[o.school or "orb"]
+  t:SetDrawLayer("OVERLAY", o.ghost and 3 or 4)   -- a wake draws under its head
+  -- a white shape takes its school's colour, or a signature's own `tint`
+  local c = o.shape and (o.tint or (ns.SpellFX and ns.SpellFX.COLOURS[o.school or "orb"]))
   if c then t:SetVertexColor(c[1], c[2], c[3], 1) else t:SetVertexColor(1, 1, 1, 1) end
   t:SetRotation(o.rot or 0)
   t:Hide()
   o.tex, o.age = t, -(o.delay or 0)
+  o.speed = self.fxSpeed or 1
+  o.trailAcc, o.ghosts = 0, 0
   self.sprites[#self.sprites + 1] = o
   return o
 end
 
+-- One fading copy of a projectile where it is now: its wake.
+function Board:Ghost(o, x, y, size)
+  local F = feel()
+  self.ghostPool = self.ghostPool or {}
+  local g = table.remove(self.ghostPool) or {}
+  g.school, g.shape, g.ghost, g.tint = o.school, o.shape, true, o.tint
+  g.trailSheet, g.done, g.cx, g.cy = nil, nil, nil, nil
+  g.x0, g.y0, g.x1, g.y1 = x, y, x, y
+  g.dur, g.s0, g.s1 = F.TRAIL_LIFE or 0.14, size * 0.85, size * 0.45
+  g.aspect, g.rot, g.fade, g.alpha = o.aspect, o.turned or o.rot, "out", 0.55
+  g.arc, g.ease, g.orient, g.spin, g.flicker, g.trail, g.onArrive, g.delay = nil, nil, nil, nil, nil, nil, nil, nil
+  g.turned = nil
+  if not self:SpawnSprite(g) then self.ghostPool[#self.ghostPool + 1] = g end
+end
+
 function Board:TickSprites(dt)
+  local F = feel()
   for i = #self.sprites, 1, -1 do
     local o = self.sprites[i]
-    o.age = o.age + dt
+    local step = dt * (o.speed or 1)
+    o.age = o.age + step
     if o.age >= 0 then
       local t = math.min(1, o.age / math.max(0.01, o.dur))
-      local x = o.x0 + (o.x1 - o.x0) * t
-      local y = o.y0 + (o.y1 - o.y0) * t + (o.arc or 0) * 4 * t * (1 - t)
+      -- the path is walked accelerating (ease) but arrives on time
+      local p = o.ease and t ^ o.ease or t
+      local x = o.x0 + (o.x1 - o.x0) * p
+      local y = o.y0 + (o.y1 - o.y0) * p + (o.arc or 0) * 4 * p * (1 - p)
       local size = o.s0 + (o.s1 - o.s0) * t
+      o.cx, o.cy = x, y          -- where it is now: a flipbook may ride on it
       o.tex:ClearAllPoints()
       o.tex:SetSize(size * (o.aspect or 1), size)
       o.tex:SetPoint("CENTER", self.frame, "BOTTOMLEFT", x, y)
       if o.orient then
         -- along the flight, bow included (the arc's slope at t)
-        local dy = (o.y1 - o.y0) + (o.arc or 0) * 4 * (1 - 2 * t)
-        o.tex:SetRotation(math.atan2(dy, o.x1 - o.x0))
+        local dy = (o.y1 - o.y0) + (o.arc or 0) * 4 * (1 - 2 * p)
+        o.turned = math.atan2(dy, o.x1 - o.x0)
+        o.tex:SetRotation(o.turned)
       elseif o.spin then
-        o.tex:SetRotation((o.rot or 0) + o.spin * o.age)
+        o.turned = (o.rot or 0) + o.spin * o.age
+        o.tex:SetRotation(o.turned)
       end
       local alpha = o.fade == "out" and (1 - t) or o.fade == "inout" and math.sin(math.pi * t) or 1
       if o.flicker then alpha = alpha * (0.35 + 0.65 * fxRandom()) end
       alpha = alpha * (o.alpha or 1)
       o.tex:SetAlpha(alpha)
       o.tex:Show()
-      if o.trail then
-        o.trailAcc = (o.trailAcc or 0) + dt
-        if o.trailAcc >= 0.025 then o.trailAcc = 0; W.Burst(self.particles, o.school, x, y, 1, fxRandom) end
+      if o.trail and t < 1 then
+        o.trailAcc = o.trailAcc + step
+        if o.trailAcc >= (F.TRAIL_EVERY or 0.035) then
+          o.trailAcc = 0
+          if o.ghosts < (F.TRAIL_MAX or 6) then
+            o.ghosts = o.ghosts + 1
+            self:Ghost(o, x, y, size)
+            --[[ ...and a trail of sheets every other copy (docs/55):
+                 sparkles, embers or smoke left hanging where it passed --
+                 decoration, the first thing dropped at the cap. ]]
+            local ts = o.trailSheet
+            if ts and o.ghosts % 2 == 1 then
+              local mw = self:MinionW()
+              if ts == "sparkle" then
+                self:Sheet("sparkle_trail", x, y, { size = 1.6 * size / mw, tint = o.trailTint, secondary = true })
+              elseif ts == "ember" then
+                self:Sheet("ember_rise", x, y, { size = 0.9 * size / mw, life = 0.35, fadeOut = 0.2, secondary = true,
+                  base = y - size * 0.3 })
+              elseif ts == "smoke" then
+                self:Sheet("smoke_puff", x, y, { size = 0.45 * size / mw, rate = 1.8, tint = "dark", alpha = 0.6, secondary = true })
+              end
+            end
+          end
+          W.Burst(self.particles, o.school, x, y, 1, fxRandom)
+        end
       end
       if t >= 1 then
         o.tex:Hide(); table.remove(self.sprites, i)
+        o.done = true
         self.spritePool[#self.spritePool + 1] = o.tex
+        if o.ghost then self.ghostPool[#self.ghostPool + 1] = o end
         if o.onArrive then o.onArrive(x, y) end
       end
     end
@@ -1577,10 +2158,860 @@ end
 
 function Board:ClearSprites()
   self.spritePool = self.spritePool or {}
+  self.ghostPool = self.ghostPool or {}
   for _, o in ipairs(self.sprites or {}) do
     o.tex:Hide(); self.spritePool[#self.spritePool + 1] = o.tex
+    o.done = true
+    if o.ghost then self.ghostPool[#self.ghostPool + 1] = o end
   end
   self.sprites = {}
+  if self.ClearFlips then self:ClearFlips() end
+end
+
+-- ====================================================== flipbooks (docs/55)
+
+--[[ A FLIPBOOK: one frame-by-frame effect (Client/FX/Flipbook.lua, docs/54)
+     drawn on the spell layer -- an explosion, a frost shatter, a heal rising.
+     The headless module says which cell to show when; this only applies it.
+
+       sheet     the sheet's name (Flipbook.SHEETS). Absent from the registry
+                 -> nothing is spawned and the caller's flat sprite stands
+                 (the automatic fallback)
+       x, y      the target's centre; `base` its bottom edge, for a sheet that
+                 stands on the ground (heal_rise, lightning, fire)
+       w, h      drawn size
+       tint      {r,g,b} for a tintable sheet (else its own `tint`)
+       rate      playback rate (1 = as designed); `delay` holds it back
+       mirror    left and right swapped (the other diagonal, another look)
+       alpha     its opacity; `life` how long a hold or a loop stays up before
+                 it fades over `fadeOut` (every hold and loop has one, so none
+                 can outlive its moment), `fadeIn` a soft start
+       grow      size multiplier reached at the end of `life`/one play
+       owner     a widget: it is bound to that widget's generation and dies
+                 the moment a layout reissues it -- a dead or moved minion
+                 never carries a stale effect
+       follow    a sprite record (a projectile) to ride on, or a widget
+       secondary decoration: the first thing refused, and dropped to make
+                 room, when MAX_FLIPS are up
+       under     drawn beneath the others (a BLEND underlay for light boards)
+
+     Pooled textures; one SetTexCoord when the frame changes and one SetPoint
+     a frame is the whole per-frame cost; nothing is allocated per frame. ]]
+Board.MAX_FLIPS = 28
+
+function Board:SpawnFlip(o)
+  local FB = ns.Flipbook
+  local s = FB and FB.SHEETS and FB.SHEETS[o.sheet]
+  if not s or not self.spellLayer then return nil end
+  self.flips = self.flips or {}
+  self.flipPool = self.flipPool or {}
+  if #self.flips >= Board.MAX_FLIPS then
+    if o.secondary then return nil end
+    -- a primary takes the place of the oldest secondary layer
+    local victim
+    for i, q in ipairs(self.flips) do if q.secondary then victim = i; break end end
+    if not victim then return nil end
+    self:ReleaseFlip(victim)
+  end
+  local t = table.remove(self.flipPool) or self.spellLayer:CreateTexture(nil, "OVERLAY", nil, 5)
+  t:SetTexture(s.file)
+  -- `blend` overrides the sheet's own mode (a shade: an ADD sheet drawn dark)
+  t:SetBlendMode(o.blend or (s.additive and "ADD" or "BLEND"))
+  t:SetDrawLayer("OVERLAY", o.under and 2 or (o.top and 6 or 5))
+  local c = s.tintable and (o.tint or s.tint) or nil
+  if c then t:SetVertexColor(c[1], c[2], c[3], 1) else t:SetVertexColor(1, 1, 1, 1) end
+  t:Hide()
+  o.tex, o.age, o.frame = t, -(o.delay or 0), nil
+  o.speed = self.fxSpeed or 1
+  o.ownerGen = o.owner and o.owner.gen
+  o.w = o.w or 64; o.h = o.h or o.w
+  self.flips[#self.flips + 1] = o
+  return o
+end
+
+function Board:ReleaseFlip(i)
+  local o = self.flips[i]
+  if not o then return end
+  table.remove(self.flips, i)
+  o.tex:Hide()
+  self.flipPool[#self.flipPool + 1] = o.tex
+  o.tex, o.owner, o.follow, o.released = nil, nil, nil, true
+end
+
+--[[ Every flipbook goes (a match reset, a sprite clear). `heldOnly`: just the
+     holds and loops -- what an ending presentation lets go of. ]]
+function Board:ClearFlips(heldOnly)
+  local FB = ns.Flipbook
+  for i = #(self.flips or {}), 1, -1 do
+    local o = self.flips[i]
+    local s = FB and FB.SHEETS[o.sheet]
+    if not heldOnly or not s or s.loop or s.hold then self:ReleaseFlip(i) end
+  end
+end
+
+function Board:TickFlips(dt)
+  local FB = ns.Flipbook
+  local list = self.flips
+  for i = #list, 1, -1 do
+    local o = list[i]
+    local dead = o.owner ~= nil and o.owner.gen ~= o.ownerGen
+    if not dead then
+      o.age = o.age + dt * (o.speed or 1)
+      if o.age >= 0 then
+        local f = FB.Frame(o.sheet, o.age, o.rate or 1)
+        local life = o.life
+        local a = o.alpha or 1
+        if f == nil then dead = true
+        elseif life then
+          if o.age >= life + (o.fadeOut or 0.2) then dead = true
+          elseif o.age > life then a = a * (1 - (o.age - life) / (o.fadeOut or 0.2)) end
+        end
+        if not dead then
+          if o.fadeIn and o.age < o.fadeIn then a = a * o.age / o.fadeIn end
+          local x, y = o.x, o.y
+          local fw = o.follow
+          if fw then
+            if fw.cx then x, y = fw.cx + (o.dx or 0), fw.cy + (o.dy or 0)
+            elseif fw.rect then
+              local r = fw.poseRect or fw.rect
+              x, y = r.x + r.w / 2 + (o.dx or 0), r.y + r.h / 2 + (o.dy or 0)
+              -- riding a card: its size too (the cast card shrinks as it burns)
+              if o.followSize then o.w, o.h = r.w, r.h end
+            end
+            -- a loop riding a projectile goes when the projectile has landed
+            if fw.done and FB.SHEETS[o.sheet].loop then dead = true end
+          end
+          if not dead then
+            if f ~= o.frame then
+              o.frame = f
+              o.tex:SetTexCoord(FB.Coords(o.sheet, f, o.mirror))
+            end
+            local k = 1
+            if o.grow then
+              local span = life or FB.Length(o.sheet, o.rate or 1) or 1
+              k = 1 + (o.grow - 1) * math.min(1, o.age / math.max(0.01, span))
+            end
+            if fw or o.grow or not o.placed then
+              o.placed = true
+              local w, h = o.w * k, o.h * k
+              local cx, cy = FB.Centre(o.sheet, x, y, o.base and (o.base + (y - o.y)) or nil, h)
+              o.tex:ClearAllPoints()
+              o.tex:SetSize(w, h * (o.squash or 1))
+              o.tex:SetPoint("CENTER", self.frame, "BOTTOMLEFT", cx, cy)
+            end
+            o.tex:SetAlpha(math.max(0, a))
+            o.tex:Show()
+          end
+        end
+      end
+    end
+    if dead then self:ReleaseFlip(i) end
+  end
+end
+
+--[[ How many flipbooks are on screen (or about to be). ]]
+function Board:LiveFlips()
+  return self.flips and #self.flips or 0
+end
+
+-- A minion's width on this table: the unit the sheets are sized in (docs/54).
+function Board:MinionW()
+  local L = self.L
+  return (L and L.minionW) or 90 * ((L and L.scale) or 1)
+end
+
+local function tintOf(name)
+  if type(name) == "table" then return name end
+  local Sig = ns.Signature
+  return (Sig and Sig.Tint(name)) or (name and ns.SpellFX and ns.SpellFX.COLOURS[name]) or nil
+end
+-- the flat sprites (fx-<school>.tga) exist for SpellFX's eight schools only
+local FLAT_SCHOOL = { fel = "nature", gold = "holy", blood = "fire", roar = "fire", ice = "frost",
+  grey = "orb", dark = "shadow", mech = "orb", ember = "fire", dream = "nature", sand = "orb", white = "orb" }
+local function flatSchool(name)
+  if type(name) ~= "string" then return "orb" end
+  if ns.SpellFX and ns.SpellFX.COLOURS[name] then return name end
+  return FLAT_SCHOOL[name] or "orb"
+end
+
+--[[ ONE SHEET at (x, y), `o.size` times its suggested size (docs/54) --
+     the board's own Flipbook call. `o.tint` may be a school or tint name.
+
+     LIGHT BOARDS. Every table's playfield is light sand, and an ADD sheet
+     there washes toward white. So a key ADD layer is SHADED: the same frame
+     drawn first in BLEND, darkened from its tint, a little larger -- a
+     dark silhouette under the light, the same shape on the same clock
+     (docs/54's "layer a BLEND sheet under it"). Shading is decoration: it
+     is the first thing dropped when the flipbook cap is reached. ]]
+function Board:Sheet(name, x, y, o)
+  o = o or {}
+  local FB = ns.Flipbook
+  local s = FB and FB.SHEETS[name]
+  if not s then return nil end
+  local w, h = FB.Size(name, self:MinionW() * (o.size or 1))
+  o.sheet, o.x, o.y, o.w, o.h = name, x, y, w, h
+  o.tint = tintOf(o.tint)
+  if o.shade and s.additive then
+    local c = o.tint or s.tint or { 1, 1, 1 }
+    local k = Board.SHADE_DARK
+    self:SpawnFlip({ sheet = name, x = x, y = y, w = w * 1.08, h = h * 1.08, base = o.base, rate = o.rate,
+      delay = o.delay, mirror = o.mirror, life = o.life, fadeOut = o.fadeOut, grow = o.grow, follow = o.follow,
+      owner = o.owner, squash = o.squash, blend = "BLEND", tint = { c[1] * k, c[2] * k, c[3] * k },
+      alpha = (o.alpha or 1) * Board.SHADE_ALPHA, under = true, secondary = true })
+  end
+  return self:SpawnFlip(o)
+end
+Board.SHADE_DARK, Board.SHADE_ALPHA = 0.28, 0.5
+
+--[[ A sound paired with an effect (Signature.SOUND, Client/FX/Sounds.lua):
+     the same one twice inside a beat is one sound, so an area of eight
+     explosions is not eight explosions loud. ]]
+function Board:FXSound(key)
+  if not key then return end
+  local now = GetTime and GetTime() or 0
+  self.fxSoundAt = self.fxSoundAt or {}
+  if (self.fxSoundAt[key] or -1) + 0.07 > now then return end
+  self.fxSoundAt[key] = now
+  if ns.Sounds and ns.Sounds.Play then ns.Sounds.Play(key) end
+end
+
+--[[ WHERE A STEP DRAWS (Signature's places), as a rect on this table.
+     `opts` is the beat's plan (whose action, what was aimed at); `ctx` what
+     the choreography captured for a per-target beat (its point and source),
+     taken when the beat was built so a redraw cannot move them. ]]
+function Board:FXRect(place, p, opts, ctx)
+  local L = self.L
+  if not L then return nil end
+  opts, ctx, p = opts or {}, ctx or {}, p or {}
+  local mine = opts.mine ~= false
+  if opts.caster then mine = opts.caster ~= "foe" end
+  local own, enemy = mine and L.hero or L.foeHero, mine and L.foeHero or L.hero
+  local mw = self:MinionW()
+  local slot = L.boardSlots[1] or L.foeBoardSlots[1]
+  local mh = slot and slot.h or mw * 1.3
+  local function around(pt, hero)
+    if not pt then return nil end
+    local w, h = mw, mh
+    if hero then w, h = own.w, own.h end
+    return { x = pt.x - w / 2, y = pt.y - h / 2, w = w, h = h }
+  end
+  if place == "caster" or place == "ownHero" then return own end
+  if place == "enemyHero" then return enemy end
+  if place == "centre" then
+    local f = L.field or { x = 0, y = 0, w = self.frame:GetWidth(), h = self.frame:GetHeight() }
+    return { x = f.x + f.w / 2 - mw / 2, y = f.y + f.h / 2 - mh / 2, w = mw, h = mh }
+  end
+  if place == "deck" then return (mine and L.deck or L.foeDeck) or own end
+  if place == "point" then return around(ctx.point, ctx.isHero) or enemy end
+  if place == "source" then return around(ctx.from, opts.from and opts.from.isHero) or own end
+  if place == "taker" then
+    if ctx.from then return around(ctx.from, opts.from and opts.from.isHero) end
+    return opts.side == "foe" and L.foeHero or L.hero
+  end
+  if place == "slot" then return ((p.side == "foe") and L.foeBoardSlots or L.boardSlots)[p.index or 1] end
+  if place == "self" then
+    if ctx.self then return around(ctx.self) end
+    if ctx.point and not ctx.from then return around(ctx.point, ctx.isHero) end
+    if self.playLanding then return self.playLanding end
+    local list = (opts.side == "foe" or (opts.side == nil and not mine)) and L.foeBoardSlots or L.boardSlots
+    return (opts.slot and list[opts.slot]) or own
+  end
+  if place == "target" then
+    if ctx.point then return around(ctx.point, ctx.isHero) end
+    if opts.targeted then
+      if opts.targetIsHero then return opts.targetSide == "self" and L.hero or L.foeHero end
+      local list = opts.targetSide == "self" and L.boardSlots or L.foeBoardSlots
+      return list[opts.targetIndex or 1] or enemy
+    end
+    return enemy
+  end
+  return own
+end
+
+-- A row of board slots, relative to whose action it is: "foe", "own", "all".
+function Board:FXRows(which, opts)
+  local L = self.L
+  local mine = (opts or {}).mine ~= false
+  if opts and opts.caster then mine = opts.caster ~= "foe" end
+  local rows = {}
+  local function add(list) for _, r in ipairs(list or {}) do rows[#rows + 1] = r end end
+  if which == "foe" or which == "all" then add(mine and L.foeBoardSlots or L.boardSlots) end
+  if which == "own" or which == "all" then add(mine and L.boardSlots or L.foeBoardSlots) end
+  return rows
+end
+
+local function centreOf(r) return r.x + r.w / 2, r.y + r.h / 2 end
+
+-- a layer's mirror: "side" mirrors the opponent's, "alt" alternates
+function Board:FXMirror(m, opts)
+  if m == "side" then return (opts or {}).mine == false end
+  if m == "alt" then self.fxAlt = not self.fxAlt; return self.fxAlt end
+  return m and true or false
+end
+
+--[[ A burst's layers at (cx, cy), the target's base at `base`. The first
+     ADD layer is shaded for the light table. Returns whether any sheet was
+     spawned (none: the caller draws its flat fallback). ]]
+function Board:FXLayers(layers, cx, cy, base, p, opts)
+  local any = false
+  for i, l in ipairs(layers or {}) do
+    local f = self:Sheet(l.sheet, cx, cy, { size = l.size, tint = l.tint or p.tint or p.school, rate = l.rate,
+      mirror = self:FXMirror(l.mirror, opts), alpha = l.alpha, under = l.under, life = l.life,
+      fadeOut = l.fadeOut, delay = l.delay, grow = l.grow, secondary = l.secondary, base = base,
+      squash = l.squash, shade = (i == 1 and not p.noShade) })
+    if f then any = true end
+  end
+  return any
+end
+
+-- The flat extras a burst may add: a glow, a shockwave ring, sparks, a shake, a sound.
+function Board:FXExtras(p, cx, cy, any)
+  local mw = self:MinionW()
+  local school = flatSchool(p.school or p.tint)
+  local c = tintOf(p.tint or p.school)
+  if p.flash or not any then
+    local s = (p.flash or 1.3) * mw
+    self:SpawnSprite({ school = school, x0 = cx, y0 = cy, x1 = cx, y1 = cy, dur = 0.32, s0 = s * 0.3, s1 = s,
+      fade = "out", alpha = any and 0.7 or 1 })
+  end
+  if p.ring then
+    self:SpawnSprite({ school = school, shape = "ring", tint = c, x0 = cx, y0 = cy, x1 = cx, y1 = cy, dur = 0.45,
+      s0 = mw * 0.4, s1 = p.ring * mw, fade = "out" })
+  end
+  if p.sparks and p.sparks > 0 then
+    local kind = (ns.SpellFX and ns.SpellFX.MOTION and ns.SpellFX.MOTION[school]) and school or "hit_spark"
+    W.Burst(self.particles, kind, cx, cy, p.sparks, fxRandom)
+  end
+  if p.shake and p.shake > 0 and self.shake then W.Shake(self.shake, p.shake) end
+  if p.sound then self:FXSound(p.sound) end
+end
+
+local BLOCK = {}
+Board.FX_BLOCKS = BLOCK
+
+function Board:FXBlock(name, p, opts, ctx)
+  local fn = BLOCK[name]
+  if not (fn and self.L) then return false end
+  fn(self, p or {}, opts or {}, ctx or {})
+  return true
+end
+
+-- BURST: layered sheets where something lands, with their flat extras.
+function BLOCK.burst(b, p, opts, ctx)
+  local r = b:FXRect(p.at or "target", p, opts, ctx)
+  if not r then return end
+  local mw = b:MinionW()
+  local cx, cy = r.x + r.w / 2 + (p.dx or 0) * mw, r.y + r.h / 2 + (p.dy or 0) * mw
+  local layers = (ctx.heal and p.heal) or p.layers
+  local any = b:FXLayers(layers, cx, cy, r.y, p, opts)
+  b:FXExtras(p, cx, cy, any)
+end
+
+--[[ PROJECTILE: the flat orb (or a streak: an arrow, a knife) thrown from
+     one place at another, accelerating, with a wake and a trail of sheets
+     (sparkles, embers, smoke) and a sheet riding on it (a fireball's flames);
+     `land` is a burst where it arrives. Arrives `dur` later at the
+     presentation's speed -- the moment its number lands. ]]
+function BLOCK.projectile(b, p, opts, ctx)
+  local from = b:FXRect(p.from or "caster", p, opts, ctx)
+  local to = b:FXRect(p.to or "target", p, opts, ctx)
+  if not (from and to) then return end
+  local mw = b:MinionW()
+  local sx, sy = centreOf(from)
+  local tx, ty = centreOf(to)
+  local size = (p.size or 1) * mw
+  local school = flatSchool(p.school)
+  local o = b:SpawnSprite({ school = school, shape = p.streak and "streak" or p.shape, tint = tintOf(p.tint or p.school),
+    x0 = sx, y0 = sy, x1 = tx, y1 = ty, dur = p.dur or 0.3, s0 = size * (p.streak and 0.5 or 0.85),
+    s1 = size * (p.streak and 0.5 or 1.05), aspect = p.streak and 3.2 or nil, orient = p.streak or nil,
+    spin = (p.spin and not p.streak) and 12 or nil, arc = (p.arc or 0.3) * mw, trail = true,
+    ease = p.ease or feel().PROJECTILE_EASE or 2, trailSheet = p.trail, trailTint = tintOf(p.tint or p.school),
+    onArrive = p.land and function() BLOCK.burst(b, p.land, opts, ctx) end or nil })
+  if o and p.ride then
+    b:Sheet(p.ride, sx, sy, { size = (p.rideSize or 0.8) * 0.8, follow = o, life = (p.dur or 0.3) + 0.05,
+      fadeOut = 0.05, mirror = b:FXMirror("alt"), alpha = 0.95, dy = -size * 0.25 })
+  end
+end
+
+-- DROP: something falling out of the sky onto its target (Hammer of Wrath, Starfire).
+function BLOCK.drop(b, p, opts, ctx)
+  local to = b:FXRect(p.at or "target", p, opts, ctx)
+  if not to then return end
+  local mw = b:MinionW()
+  local tx, ty = centreOf(to)
+  local top = (b.frame:GetHeight() or 720) + mw
+  local size = (p.size or 1) * mw
+  b:SpawnSprite({ school = flatSchool(p.school), x0 = tx - mw * 0.4, y0 = top, x1 = tx, y1 = ty, dur = p.dur or 0.24,
+    s0 = size * 0.7, s1 = size, trail = true, ease = 2.2, trailSheet = "sparkle", trailTint = tintOf(p.school),
+    onArrive = p.land and function() BLOCK.burst(b, p.land, opts, ctx) end or nil })
+end
+
+--[[ RAIN: shards, stars or fire falling on a row, staggered left to right
+     (the per-target impacts are the beats': they land where the engine hit). ]]
+function BLOCK.rain(b, p, opts, ctx)
+  local rows = b:FXRows(p.rows or "foe", opts)
+  local mw = b:MinionW()
+  local top = (b.frame:GetHeight() or 720) + mw
+  local c = tintOf(p.school)
+  for i, r in ipairs(rows) do
+    local cx, cy = centreOf(r)
+    for k = 1, p.count or 2 do
+      local jx = (fxRandom() - 0.5) * r.w * 0.7
+      b:SpawnSprite({ school = flatSchool(p.school), shape = p.streak and "streak" or nil, tint = c,
+        x0 = cx + jx - mw * 0.5, y0 = top, x1 = cx + jx * 0.4, y1 = cy - r.h * 0.1 * k, dur = p.dur or 0.24,
+        s0 = mw * (p.streak and 0.35 or 0.7), s1 = mw * (p.streak and 0.35 or 0.9), aspect = p.streak and 3 or nil,
+        orient = p.streak or nil, ease = 2, delay = (i - 1) * (p.stagger or 0.08) + (k - 1) * 0.06,
+        trail = k == 1, trailSheet = "sparkle", trailTint = c })
+    end
+  end
+end
+
+--[[ A WALL SWEEPING A ROW (Flamestrike's fire, Consecration's light): a
+     column of the sheet rises at each minion as the wall reaches it -- at
+     `start + (i-1) * stagger`, the same rhythm the Director's beats were
+     re-timed to (Signature.Shape) -- and between them, so an empty row is
+     still swept edge to edge. ]]
+function BLOCK.wallSweep(b, p, opts, ctx)
+  local rows = b:FXRows(p.rows or "foe", opts)
+  local L = b.L
+  local field = L.field or { x = 0, w = b.frame:GetWidth() }
+  local mw = b:MinionW()
+  -- each row of the sweep (one for "foe"/"own", two for "all")
+  local bands = {}
+  for _, r in ipairs(rows) do
+    local key = math.floor(r.y + 0.5)
+    bands[key] = bands[key] or { y = r.y, h = r.h, slots = {} }
+    table.insert(bands[key].slots, r)
+  end
+  if next(bands) == nil then
+    local band = (p.rows == "own") == ((opts.mine ~= false)) and L.boardSlots or L.foeBoardSlots
+    local y = (L.field and L.field.y + L.field.h * ((opts.mine ~= false) == (p.rows ~= "own") and 0.62 or 0.38)) or 300
+    bands[1] = { y = y - mw * 0.6, h = mw * 1.2, slots = {} }
+  end
+  local start, step = p.start or 0.1, p.stagger or 0.08
+  for _, band in pairs(bands) do
+    table.sort(band.slots, function(a, c) return a.x < c.x end)
+    local xs, ts = {}, {}
+    local n = #band.slots
+    -- the wall's columns: just before the first minion, each minion, just after the last
+    if n > 0 then
+      xs[1], ts[1] = math.max(field.x + mw * 0.4, band.slots[1].x - mw * 0.45), start - step
+      for i, r in ipairs(band.slots) do xs[#xs + 1], ts[#ts + 1] = r.x + r.w / 2, start + (i - 1) * step end
+      local last = band.slots[n]
+      xs[#xs + 1], ts[#ts + 1] = math.min(field.x + field.w - mw * 0.4, last.x + last.w + mw * 0.45), start + n * step
+    end
+    if n == 0 then
+      xs, ts = {}, {}
+      for k = 0, 4 do xs[k + 1], ts[k + 1] = field.x + field.w * (0.1 + 0.2 * k), start + k * step end
+    end
+    for k = 1, #xs do
+      -- a column between two minions as well, so the wall is unbroken
+      for half = 0, (k < #xs) and 1 or 0 do
+        local x = half == 0 and xs[k] or (xs[k] + xs[k + 1]) / 2
+        local t = half == 0 and ts[k] or (ts[k] + ts[k + 1]) / 2
+        b:Sheet(p.sheet or "fire_loop", x, band.y + band.h / 2, { size = (p.size or 1.2) * (half == 1 and 0.8 or 1),
+          tint = p.tint, delay = math.max(0, t), life = p.life or 0.5, fadeOut = 0.25, base = band.y,
+          mirror = (k + half) % 2 == 0, secondary = half == 1, fadeIn = 0.06, shade = half == 0 })
+      end
+    end
+  end
+end
+
+--[[ CHARGE UP: power gathering at a place before it is let go (Pyroblast at
+     the hero, Twisting Nether's vortex at the centre): a swelling glow,
+     motes drawn in from a ring, embers for fire, a spinning ring for p.spin. ]]
+function BLOCK.chargeUp(b, p, opts, ctx)
+  local r = b:FXRect(p.at or "caster", p, opts, ctx)
+  if not r then return end
+  local mw = b:MinionW()
+  local cx, cy = centreOf(r)
+  local dur = p.dur or 0.6
+  local any = b:Sheet("glow_loop", cx, cy, { size = p.size or 1.2, tint = p.school, life = dur, fadeOut = 0.12,
+    grow = 1.5, rate = 1.4, fadeIn = 0.1, shade = true })
+  if p.school == "fire" then
+    b:Sheet("ember_rise", cx, cy, { size = (p.size or 1.2) * 0.9, life = dur, fadeOut = 0.15, base = r.y, secondary = true })
+  end
+  local rad = mw * 1.1 * (p.size or 1)
+  local school = flatSchool(p.school)
+  for k = 0, 7 do
+    local a = k / 8 * math.pi * 2
+    b:SpawnSprite({ school = school, shape = "spark", tint = tintOf(p.school),
+      x0 = cx + math.cos(a) * rad, y0 = cy + math.sin(a) * rad, x1 = cx, y1 = cy,
+      dur = dur * 0.5, s0 = mw * 0.35, s1 = mw * 0.12, spin = 6, delay = dur * 0.45 * (k % 4) / 4 })
+  end
+  if p.spin then
+    b:SpawnSprite({ school = school, shape = "ring", tint = tintOf(p.school), x0 = cx, y0 = cy, x1 = cx, y1 = cy,
+      dur = dur, s0 = mw * 4 * (p.size or 1) / 2, s1 = mw * 0.6, spin = 7, fade = "inout" })
+  end
+  if not any then b:FXExtras({ school = p.school, flash = p.size or 1.2 }, cx, cy, false) end
+end
+
+-- RIPPLE OUT: a shockwave from a place across the table (Holy Nova, Whirlwind, Deathwing).
+function BLOCK.rippleOut(b, p, opts, ctx)
+  local r = b:FXRect(p.at or "caster", p, opts, ctx)
+  if not r then return end
+  local mw = b:MinionW()
+  local cx, cy = centreOf(r)
+  local c = tintOf(p.school)
+  local school = flatSchool(p.school)
+  for k = 0, 1 do
+    b:SpawnSprite({ school = school, shape = "ring", tint = c, x0 = cx, y0 = cy, x1 = cx, y1 = cy,
+      dur = (p.dur or 0.5) * (1 - 0.2 * k), s0 = mw * 0.5, s1 = mw * (p.size or 6) * (1 - 0.25 * k),
+      fade = "out", delay = 0.06 * k })
+  end
+  if p.sheet then b:Sheet(p.sheet, cx, cy, { size = 1.2, tint = p.school, shade = true, base = r.y }) end
+  if p.dust then b:Sheet("dust_ring", cx, cy, { size = 3.2, squash = 0.7, tint = "sand" }) end
+  if p.spin then
+    for k = 0, 5 do
+      local a = k / 6 * math.pi * 2
+      b:SpawnSprite({ school = school, shape = "streak", tint = c, x0 = cx + math.cos(a) * mw, y0 = cy + math.sin(a) * mw,
+        x1 = cx + math.cos(a + 1.4) * mw * 2.6, y1 = cy + math.sin(a + 1.4) * mw * 2.6, dur = p.dur or 0.45,
+        s0 = mw * 0.5, s1 = mw * 0.4, aspect = 3, orient = true, fade = "out" })
+    end
+  end
+end
+
+--[[ HEAVY LANDING: a big minion's slam (on top of PlayMinion's own dust
+     and thump): a ring of table dust, an impact, smoke under it, the
+     card's own extra sheet, a shockwave ring, a shake. ]]
+function BLOCK.heavyLand(b, p, opts, ctx)
+  local r = b:FXRect("self", p, opts, ctx)
+  if not r then return end
+  local mw = b:MinionW()
+  local cx, cy = centreOf(r)
+  local size = p.size or 1.2
+  b:Sheet("dust_ring", cx, cy - r.h * 0.1, { size = size * 1.2, squash = 0.75, tint = "sand" })
+  b:Sheet("impact_heavy", cx, cy, { size = size, tint = p.tint, shade = true })
+  b:Sheet("smoke_puff", cx, cy - r.h * 0.15, { size = size * 0.9, tint = "sand", under = true, secondary = true, alpha = 0.8 })
+  if p.extra then b:Sheet(p.extra, cx, cy, { size = size * 0.9, tint = p.tint, base = r.y, life = 0.6, shade = true }) end
+  b:SpawnSprite({ school = flatSchool(p.tint), shape = "ring", tint = tintOf(p.tint), x0 = cx, y0 = cy, x1 = cx, y1 = cy,
+    dur = 0.5, s0 = mw * 0.6, s1 = mw * 3.4 * size / 1.2, fade = "out" })
+  if b.shake then W.Shake(b.shake, 2 + 2.5 * size) end
+  b:FXSound("fx_heavy")
+end
+
+-- MOTES: sparks streaming from one place to another (cards drawn, life flowing).
+function BLOCK.motes(b, p, opts, ctx)
+  local to = b:FXRect(p.to or "caster", p, opts, ctx)
+  if not to then return end
+  local mw = b:MinionW()
+  local tx, ty = centreOf(to)
+  local from = p.from ~= "ring" and b:FXRect(p.from or "caster", p, opts, ctx) or nil
+  local fx, fy = tx, ty
+  if from then fx, fy = centreOf(from) end
+  local n, dur = p.n or 6, p.dur or 0.4
+  local c = tintOf(p.school)
+  for k = 1, n do
+    local x0, y0 = fx, fy
+    if not from then
+      local a = k / n * math.pi * 2
+      x0, y0 = tx + math.cos(a) * mw * 1.1, ty + math.sin(a) * mw * 1.1
+    end
+    b:SpawnSprite({ school = flatSchool(p.school), shape = "spark", tint = c, x0 = x0, y0 = y0, x1 = tx, y1 = ty,
+      dur = dur * 0.6, s0 = mw * 0.3, s1 = mw * 0.14, arc = ((k % 2 == 0) and 1 or -1) * mw * 0.4, spin = 6,
+      delay = dur * 0.4 * (k - 1) / math.max(1, n - 1) })
+  end
+end
+
+--[[ A BEAM: a jagged, flickering arc from one place to another, redrawn
+     with fresh jitter so it crackles (docs/18's lightning). ]]
+function Board:DrawBeam(sx, sy, tx, ty, school, delay)
+  local scale = (self.L and self.L.scale) or 1
+  for pass = 0, 1 do
+    local segs = 6
+    local px, py = sx, sy
+    local dx, dy = tx - sx, ty - sy
+    local len = math.max(1, math.sqrt(dx * dx + dy * dy))
+    local nx, ny = -dy / len, dx / len
+    for k = 1, segs do
+      local f = k / segs
+      local j = k < segs and (fxRandom() - 0.5) * 60 * scale or 0
+      local qx, qy = sx + dx * f + nx * j, sy + dy * f + ny * j
+      local mx, my = (px + qx) / 2, (py + qy) / 2
+      local sl = math.sqrt((qx - px) ^ 2 + (qy - py) ^ 2)
+      local rot, d = math.atan2(qy - py, qx - px), (delay or 0) + pass * 0.13 + k * 0.012
+      self:SpawnSprite({ school = school, shape = "streak", x0 = mx, y0 = my, x1 = mx, y1 = my,
+        dur = 0.16, s0 = 40 * scale, s1 = 34 * scale, aspect = math.max(1, sl * 1.15 / (40 * scale)),
+        rot = rot, flicker = true, delay = d })
+      if pass == 0 then
+        self:SpawnSprite({ school = school, shape = "streak", x0 = mx, y0 = my, x1 = mx, y1 = my,
+          dur = 0.3, s0 = 110 * scale, s1 = 90 * scale, aspect = math.max(1, sl * 1.4 / (110 * scale)),
+          rot = rot, fade = "out", alpha = 0.45, delay = d })
+      end
+      px, py = qx, qy
+    end
+  end
+end
+function BLOCK.beam(b, p, opts, ctx)
+  local from = b:FXRect(p.from or "caster", p, opts, ctx)
+  local to = b:FXRect(p.to or "target", p, opts, ctx)
+  if not (from and to) then return end
+  local sx, sy = centreOf(from)
+  local tx, ty = centreOf(to)
+  b:DrawBeam(sx, sy, tx, ty, flatSchool(p.school), 0)
+end
+
+-- FAN: a blade at every enemy minion at once (Fan of Knives).
+function BLOCK.fan(b, p, opts, ctx)
+  local own = b:FXRect("caster", p, opts, ctx)
+  local hx, hy = centreOf(own)
+  local mw = b:MinionW()
+  for i, r in ipairs(b:FXRows("foe", opts)) do
+    local tx, ty = centreOf(r)
+    b:SpawnSprite({ school = flatSchool(p.school), shape = "streak", x0 = hx, y0 = hy, x1 = tx, y1 = ty,
+      dur = 0.22, s0 = mw * 0.25, s1 = mw * 0.25, aspect = 3.5, orient = true, delay = 0.02 * i })
+  end
+  b:SpawnSprite({ school = flatSchool(p.school), shape = "ring", x0 = hx, y0 = hy, x1 = hx, y1 = hy,
+    dur = 0.35, s0 = mw * 0.5, s1 = mw * 2.6, fade = "out" })
+end
+
+-- CRYSTALS: the mana crystals pop again (Innervate's mana).
+function BLOCK.crystals(b, p, opts, ctx)
+  if opts.mine == false then return end
+  local snap = b.snapshot or {}
+  if b.PopCrystals then b:PopCrystals(snap.mana or 0) end
+end
+
+--[[ A TETHER: a crackling line from one place to another that FOLLOWS a
+     minion while it moves (a mind being taken: it glides across the table
+     on the end of it). Board-owned, released at its end and by every
+     presentation end and match reset. ]]
+function BLOCK.tether(b, p, opts, ctx)
+  local from = b:FXRect(p.from or "caster", p, opts, ctx)
+  local to = b:FXRect(p.to or "target", p, opts, ctx)
+  if not (from and to) then return end
+  local L = b.L
+  local follow
+  if p.toSide and p.toIndex then
+    local list = (p.toSide == "foe") and b.foeMinions or b.myMinions
+    follow = list and list[p.toIndex]
+  end
+  b:Tether(from, to, follow, p.school or "shadow", p.dur or 0.6)
+end
+
+function Board:Tether(from, to, follow, school, dur)
+  self.tethers = self.tethers or {}
+  self.tetherPool = self.tetherPool or {}
+  if #self.tethers >= 4 then return nil end
+  local t = table.remove(self.tetherPool)
+  if not t then
+    t = { core = self.spellLayer:CreateTexture(nil, "OVERLAY", nil, 4), halo = self.spellLayer:CreateTexture(nil, "OVERLAY", nil, 3) }
+    for _, tex in ipairs({ t.core, t.halo }) do tex:SetTexture(ART .. "fx-streak.tga"); tex:SetBlendMode("ADD") end
+  end
+  local c = tintOf(school) or { 0.6, 0.25, 0.9 }
+  t.core:SetVertexColor(c[1], c[2], c[3], 1); t.halo:SetVertexColor(c[1], c[2], c[3], 1)
+  t.ax, t.ay = centreOf(from)
+  t.bx, t.by = centreOf(to)
+  t.follow, t.followGen = follow, follow and follow.gen
+  t.age, t.dur, t.speed = 0, dur, self.fxSpeed or 1
+  self.tethers[#self.tethers + 1] = t
+  -- a glow at each end
+  local mw = self:MinionW()
+  t.ends = { self:Sheet("glow_loop", t.ax, t.ay, { size = 0.7, tint = c, life = dur, fadeOut = 0.15, secondary = true }),
+             self:Sheet("glow_loop", t.bx, t.by, { size = 0.9, tint = c, life = dur, fadeOut = 0.15, secondary = true,
+               follow = follow }) }
+  self:TickTethers(0)
+  return t
+end
+
+function Board:TickTethers(dt)
+  local scale = (self.L and self.L.scale) or 1
+  for i = #(self.tethers or {}), 1, -1 do
+    local t = self.tethers[i]
+    t.age = t.age + dt * t.speed
+    local done = t.age >= t.dur
+    if not done then
+      local bx, by = t.bx, t.by
+      local w = t.follow
+      if w and w.gen == t.followGen then
+        local r = w.poseRect or w.rect
+        if r then bx, by = r.x + r.w / 2, r.y + r.h / 2 end
+      end
+      local dx, dy = bx - t.ax, by - t.ay
+      local len = math.max(1, math.sqrt(dx * dx + dy * dy))
+      local rot = math.atan2(dy, dx)
+      local v = t.age / t.dur
+      local a = math.min(1, v * 6) * math.min(1, (1 - v) * 5)
+      for k, tex in ipairs({ t.core, t.halo }) do
+        tex:ClearAllPoints()
+        tex:SetPoint("CENTER", self.frame, "BOTTOMLEFT", t.ax + dx / 2, t.ay + dy / 2)
+        tex:SetSize(len * 1.05, (k == 1 and 26 or 70) * scale)
+        if tex.SetRotation then tex:SetRotation(rot) end
+        tex:SetAlpha(a * (k == 1 and (0.55 + 0.45 * fxRandom()) or 0.4))
+        tex:Show()
+      end
+    else
+      t.core:Hide(); t.halo:Hide()
+      table.remove(self.tethers, i)
+      t.follow = nil
+      self.tetherPool[#self.tetherPool + 1] = t
+    end
+  end
+end
+
+function Board:ClearTethers()
+  for _, t in ipairs(self.tethers or {}) do
+    t.core:Hide(); t.halo:Hide(); t.follow = nil
+    self.tetherPool[#self.tetherPool + 1] = t
+  end
+  self.tethers = {}
+end
+
+--[[ THE TABLE DARKENS / A FLASH OVER EVERYTHING (Cho.MOTION.boardDarken and
+     flashScreen write these every frame of their track). The dark sits over
+     the table and what is on it, under the effects; the flash over all. ]]
+function Board:Overlay(kind, alpha, tint)
+  self.overlays = self.overlays or {}
+  local o = self.overlays[kind]
+  if not o then
+    if (alpha or 0) <= 0 then return end
+    o = self.spellLayer:CreateTexture(nil, "OVERLAY", nil, kind == "flash" and 7 or -8)
+    o:SetAllPoints(self.frame)
+    if kind == "flash" then o:SetTexture(ART .. "fx-orb.tga"); o:SetBlendMode("ADD")
+    else o:SetColorTexture(0, 0, 0, 1) end
+    self.overlays[kind] = o
+  end
+  if (alpha or 0) <= 0.005 then o:Hide(); return end
+  if kind == "flash" then
+    local c = tintOf(tint) or { 1, 1, 1 }
+    o:SetVertexColor(c[1], c[2], c[3], 1)
+  end
+  o:SetAlpha(math.min(1, alpha))
+  o:Show()
+end
+function Board:ClearOverlays()
+  for _, o in pairs(self.overlays or {}) do o:SetAlpha(0); o:Hide() end
+end
+
+--[[ THE CAST CARD BURNS AWAY from the bottom up (card_dissolve_edge, docs/55)
+     while it flicks toward its target and fades: the burning rim rides the
+     card (its pose, so it shrinks and moves with it), on the card fade's
+     clock. Bound to the flying card's generation. The MaskTexture half of
+     the dissolve (card_dissolve) is not used: Signature.UNUSED says why. ]]
+function Board:Dissolve(mine, dur)
+  local w = self.flying and self.flyingCard
+  local r = w and (w.poseRect or w.rect)
+  if not r then return nil end
+  local FB = ns.Flipbook
+  return self:SpawnFlip({ sheet = "card_dissolve_edge", x = r.x + r.w / 2, y = r.y + r.h / 2, w = r.w, h = r.h,
+    rate = FB and FB.RateFor("card_dissolve_edge", (dur or 0.34) * 1.15) or 1, follow = w, followSize = true,
+    owner = w, top = true })
+end
+
+--[[ AN ATTACK'S BLOW, drawn where it lands (Cho.Attack's impact): the
+     generic impact, or the heavy one for a big hit, tinted the blow's warm
+     white and shaded for the light table. ]]
+function Board:Strike(side, index, isHero, damage, ux, uy)
+  local L = self.L
+  if not L then return end
+  local r
+  if isHero then r = side == "foe" and L.foeHero or L.hero
+  else r = ((side == "foe") and L.foeBoardSlots or L.boardSlots)[index or 1] end
+  if not r then return end
+  local cx, cy = centreOf(r)
+  local heavy = (damage or 0) >= ((ns.Signature and ns.Signature.HEAVY_HIT) or 5)
+  local mw = self:MinionW()
+  -- a little back along the blow: the contact, not the middle of the portrait
+  cx, cy = cx - (ux or 0) * mw * 0.25, cy - (uy or 0) * mw * 0.25
+  self:Sheet(heavy and "impact_heavy" or "impact_generic", cx, cy,
+    { size = heavy and 1.0 or 0.85, tint = "orb", mirror = (ux or 0) < 0, shade = true })
+  if heavy then
+    self:Sheet("dust_ring", cx, cy - r.h * 0.2, { size = 0.9, squash = 0.7, tint = "sand", secondary = true })
+    self:FXSound("fx_heavy")
+  end
+end
+
+-- the next knock-back holds this long (a signature's long hit-stop)
+function Board:HoldNextJolt(seconds) self.nextJoltHold = seconds end
+
+--[[ A SUMMONED MINION SHOWN BEFORE THE BOARD IS REDRAWN (stage:Summoned):
+     a pooled card widget drawn as that minion, at its final seat, popping in.
+     The redraw at the presentation's end puts the real one in its place
+     without popping it a second time (`previewed`), and these are hidden. ]]
+function Board:PreviewToken(cardId, stats, r, instanceId)
+  if not (self.resolver and cardId and r) then return end
+  local Cho = ns.Choreography
+  if Cho and Cho.IsCardId and not Cho.IsCardId(cardId) then return end
+  self.previewPool = self.previewPool or {}
+  self.previews = self.previews or {}
+  local w
+  for _, c in ipairs(self.previewPool) do if not c.previewing then w = c; break end end
+  if not w then
+    w = makeCard(self.frame); w.frame:EnableMouse(false)
+    self.previewPool[#self.previewPool + 1] = w
+  end
+  w.previewing, w.gen = true, (w.gen or 0) + 1
+  w.inPlay = true
+  cardSetDescriptor(w, self.resolver:Card(cardId))
+  W.SetLiveStats(w, stats)
+  W.SetFaceDown(w, false)
+  w.glow:Hide()
+  w.frame:SetFrameLevel(PREVIEW_LEVEL + (#self.previews % 8) + 1)
+  w.frame:SetScale(1); w.frame:SetAlpha(1); w.frame:Show()
+  w.rect = nil
+  cardApplyRect(w, { x = r.x, y = r.y, w = r.w, h = r.h })
+  w.rect = { x = r.x, y = r.y, w = r.w, h = r.h }
+  self.previewed = self.previewed or {}
+  if instanceId then self.previewed[instanceId] = true end
+  self.previews[#self.previews + 1] = w
+  -- out of its own puff (the beat drew it): the pop only, no second puff
+  self:PopIn(w, w.rect, feel().POP_IN_FROM or 0.55)
+end
+
+function Board:ClearPreviews(keepIdentities)
+  for _, w in ipairs(self.previewPool or {}) do
+    if w.previewing then
+      w.previewing = false
+      w.gen = (w.gen or 0) + 1
+      w.frame:SetScale(1); w.frame:Hide()
+    end
+  end
+  self.previews = {}
+  if not keepIdentities then self.previewed = nil end
+end
+
+--[[ THE HERO TAKEN OVER (Lord Jaraxxus, Cho.MOTION.heroTakeover): at the
+     peak of the burst, the portrait, its health, the hero power and the
+     weapon the action leaves are put up under it, and pop -- the redraw at
+     the end of the presentation then finds them already so. ]]
+function Board:SwapHero(side, snap)
+  snap = snap or self.pendingSnapshot
+  if not (snap and self.L and self.resolver) then return end
+  local mine = side ~= "foe"
+  local function art(id)
+    local d = id and self.resolver:Card(id)
+    return d and d.icon, d and d.frameColor
+  end
+  local hero = mine and snap.hero or snap.foeHero
+  local widget = mine and self.hero or self.foeHero
+  if hero and widget then
+    local icon, colour = art(hero.cardId)
+    W.SetPortrait(widget, hero, icon, colour)
+    if widget.rect then self:PopIn(widget, widget.rect, 0.8) end
+  end
+  local power = mine and snap.heroPower or snap.foeHeroPower
+  local pw = mine and self.heroPower or self.foeHeroPower
+  if power and power.cardId and pw then
+    W.SetPortrait(pw, nil, (art(power.cardId)), { 0.4, 0.4, 0.45 })
+    W.FitPowerArt(pw, power.cardId)
+    if pw.rect then self:PopIn(pw, pw.rect, 0.5) end
+  end
+  local weapon = mine and snap.weapon or snap.foeWeapon
+  local ww = mine and self.weapon or self.foeWeapon
+  if weapon and ww then
+    local s = self.state
+    local L2 = Layout.Compute({ width = self.frame:GetWidth(), height = self.frame:GetHeight(),
+      handCount = s.handCount, foeHandCount = s.foeHandCount, boardCount = s.boardCount,
+      foeBoardCount = s.foeBoardCount, hasWeapon = mine or s.hasWeapon, foeHasWeapon = (not mine) or s.foeHasWeapon,
+      maxMana = s.maxMana, foeMaxMana = s.foeMaxMana })
+    local r = mine and L2.weapon or L2.foeWeapon
+    if r then
+      ww.frame:Show()
+      W.ApplyPortrait(ww, r, self.frame)
+      W.SetPortrait(ww, { health = weapon.health, atk = weapon.atk }, (art(weapon.cardId)), { 0.75, 0.7, 0.45 })
+      if ww.rect then self:PopIn(ww, ww.rect, 0.4) end
+    end
+  end
 end
 
 --[[ Lay out one spell effect. opts come from the choreography: cardId, mine,
@@ -1623,9 +3054,34 @@ function Board:SpellEffect(opts)
   end
   --[[ Where a blow lands: sparks, a flash, and for a heavy spell a shockwave
        ring and the table shaking -- at the moment of arrival. ]]
+  --[[ THE SCHOOL'S SHEET where a blow lands (Signature.IMPACT: docs/54's
+       mapping as implemented) -- an explosion or a fire impact, a frost
+       shatter, an arcane rune burst, a holy sun, a shadow knot, a lightning
+       strike from above. Drawn OVER the flat flash, which stays as the glow
+       under it and is all there is if the sheet is missing from the build. ]]
+  local Sig = ns.Signature
+  local imp = Sig and Sig.IMPACT[school] or nil
+  local mw = self:MinionW()
+  local function sheetAt(name, x, y, o)
+    o = o or {}
+    o.tint = o.tint or school
+    if o.base == nil then o.base = y - mw * 0.65 end
+    return self:Sheet(name, x, y, o)
+  end
+  local function impactSheet(x, y, size, heavy, delay)
+    if not imp then return end
+    local name = (heavy and imp.heavy) or imp.sheet
+    local k = math.max(0.85, math.min(1.6, (size or mw * 1.5) / (mw * 1.5)))
+    sheetAt(name, x, y, { size = k * ((heavy and imp.heavySize) or imp.size or 1), delay = delay, shade = true })
+    if imp.over then sheetAt(imp.over, x, y, { size = 0.8 * k, delay = (delay or 0) + 0.08, secondary = true }) end
+    if imp.under then sheetAt(imp.under, x, y, { size = 0.55 * k, tint = "dark", alpha = 0.4, under = true,
+      secondary = true, delay = delay }) end
+    if Sig.SOUND[name] then self:FXSound(Sig.SOUND[name]) end
+  end
   local function land(x, y, size, sparks)
     burst(x, y, sparks or impact.sparks)
     flash(x, y, 40 * scale, size, 0.35)
+    impactSheet(x, y, size, impact.ring)
     if impact.ring then ring(x, y, 30 * scale, size * 1.3, 0.45) end
     if impact.shake > 0 and self.shake then W.Shake(self.shake, impact.shake) end
   end
@@ -1633,14 +3089,31 @@ function Board:SpellEffect(opts)
   local tr = targetRect()
   local enemyHero = mine and L.foeHero or L.hero
   local ownHero = mine and L.hero or L.foeHero
+  -- projectiles are thrown, not slid: they accelerate into what they hit
+  local throw = feel().PROJECTILE_EASE or 2
+  --[[ AN AREA RIPPLES LEFT TO RIGHT (docs/53): each target's flash a beat
+       after the one to its left, as Hearthstone's area spells sweep the
+       row, rather than every flash at once. ]]
+  local stagger = feel().AREA_STAGGER or 0.06
+  local function ripple(r)
+    local field = L.field or { x = 0, w = self.frame:GetWidth() }
+    local f = ((r.x + r.w / 2) - field.x) / math.max(1, field.w)
+    return stagger * 7 * math.max(0, math.min(1, f))
+  end
 
   if kind == "bolt" then
     local tx, ty = center(tr or enemyHero)
     local big = spec.big and 1.5 or 1
-    self:SpawnSprite({ school = school, x0 = sx, y0 = sy, x1 = tx, y1 = ty,
+    local o = self:SpawnSprite({ school = school, x0 = sx, y0 = sy, x1 = tx, y1 = ty,
       dur = spec.heavy and 0.32 or 0.28, s0 = 90 * scale * big, s1 = 115 * scale * big,
-      arc = 50 * scale, trail = true,
+      arc = 50 * scale, trail = true, ease = throw,
+      -- a trail of sheets behind it: embers for fire, else sparkles (docs/55)
+      trailSheet = school == "fire" and "ember" or (school == "shadow" and "smoke" or "sparkle"),
+      trailTint = ns.SpellFX.COLOURS[school],
       onArrive = function(x, y) land(x, y, (spec.heavy and 260 or 200) * scale * big) end })
+    if o and school == "fire" then
+      self:Sheet("fire_loop", sx, sy, { size = 0.7 * big, follow = o, life = 0.4, fadeOut = 0.05, secondary = true })
+    end
   elseif kind == "missiles" then
     local pool = {}
     if not spec.minions then pool[1] = enemyHero end
@@ -1652,10 +3125,15 @@ function Board:SpellEffect(opts)
       local heavy = spec.heavy
       self:SpawnSprite({ school = school, x0 = sx, y0 = sy, x1 = tx, y1 = ty, dur = heavy and 0.32 or 0.26,
         s0 = (heavy and 85 or 55) * scale, s1 = (heavy and 105 or 64) * scale,
-        arc = (30 + 40 * (i % 3)) * scale, trail = true, delay = (i - 1) * 0.12,
+        arc = (30 + 40 * (i % 3)) * scale, trail = true, delay = (i - 1) * 0.12, ease = throw,
+        trailSheet = school == "fire" and "ember" or "sparkle", trailTint = ns.SpellFX.COLOURS[school],
         onArrive = function(x, y)
           if heavy then land(x, y, r.w * 1.6)
-          else burst(x, y, 10); flash(x, y, 20 * scale, 80 * scale, 0.25) end
+          else
+            burst(x, y, 10); flash(x, y, 20 * scale, 80 * scale, 0.25)
+            -- each missile its own small impact (docs/54: impact_fire, else generic)
+            sheetAt(school == "fire" and "impact_fire" or "impact_generic", x, y, { size = 0.6, shade = true })
+          end
         end })
     end
   elseif kind == "beam" then
@@ -1706,7 +3184,10 @@ function Board:SpellEffect(opts)
       local hx, hy = center(ownHero)
       self:SpawnSprite({ school = school, shape = "streak", x0 = hx, y0 = hy, x1 = tx, y1 = ty,
         dur = 0.22, s0 = 22 * scale, s1 = 22 * scale, aspect = 3.5, orient = true, delay = 0.02 * i,
-        onArrive = function(x, y) burst(x, y, 8); flash(x, y, 20 * scale, r.w * 1.1, 0.25) end })
+        onArrive = function(x, y)
+          burst(x, y, 8); flash(x, y, 20 * scale, r.w * 1.1, 0.25)
+          sheetAt("slash", x, y, { size = 0.8, mirror = (i % 2 == 0), shade = true })
+        end })
     end
     local hx, hy = center(ownHero)
     ring(hx, hy, 40 * scale, 220 * scale, 0.35)
@@ -1714,6 +3195,11 @@ function Board:SpellEffect(opts)
     local r = tr or enemyHero
     local cx, cy = center(r)
     local reach = r.w * 1.4
+    -- the blade's own sheet (docs/54): a slash, an X for a double or heavy
+    -- stroke, mirrored for the opponent's so theirs cut the other way
+    local cross = (spec.count or 1) >= 2 or spec.heavy
+    sheetAt(cross and "slash_cross" or "slash", cx, cy, { size = 1.2 * r.w / mw, mirror = not mine,
+      tint = school == "orb" and "orb" or school, shade = true })
     for i = 1, spec.count or 1 do
       -- down-left to up-right, then the second stroke crossing it
       local dir = (i % 2 == 1) and 1 or -1
@@ -1734,7 +3220,7 @@ function Board:SpellEffect(opts)
     local tx, ty = center(r)
     local hx, hy = center(ownHero)
     self:SpawnSprite({ school = school, x0 = sx, y0 = sy, x1 = tx, y1 = ty, dur = 0.28,
-      s0 = 80 * scale, s1 = 100 * scale, arc = 40 * scale, trail = true,
+      s0 = 80 * scale, s1 = 100 * scale, arc = 40 * scale, trail = true, ease = throw,
       onArrive = function(x, y)
         land(x, y, r.w * 1.5)
         -- the life flowing home: a thread of motes back to the caster
@@ -1756,10 +3242,13 @@ function Board:SpellEffect(opts)
     -- the claw's edge: a bright streak leading the wave
     self:SpawnSprite({ school = school, shape = "streak", x0 = x0, y0 = y, x1 = x1, y1 = y, dur = 0.42,
       s0 = band.h * 0.35, s1 = band.h * 0.35, aspect = 4, fade = "inout" })
-    for _, r in ipairs(rows) do
+    for k, r in ipairs(rows) do
       local cx, cy = center(r)
       local delay = 0.42 * math.max(0, math.min(1, (cx - x0) / math.max(1, x1 - x0)))
       flash(cx, cy, 30 * scale, r.w * 1.4, 0.3, delay)
+      -- as the wave passes: a claw (Swipe, Cleave) or a lick of fire
+      if school == "fire" then sheetAt("impact_fire", cx, cy, { size = 0.9, delay = delay })
+      else sheetAt("slash", cx, cy, { size = 1.0, delay = delay, mirror = (k % 2 == 0), shade = true }) end
     end
   elseif kind == "rain" then
     local rows = slotsOf(spec.side or "foe")
@@ -1767,14 +3256,20 @@ function Board:SpellEffect(opts)
     local top = self.frame:GetHeight()
     for i, r in ipairs(rows) do
       local cx, cy = center(r)
-      local delay = 0.05 * i + fxRandom() * 0.12
+      local delay = ripple(r) + fxRandom() * 0.05
       self:SpawnSprite({ school = school, x0 = cx - 30 * scale, y0 = top, x1 = cx, y1 = cy,
-        dur = 0.24, s0 = 95 * scale, s1 = 125 * scale, trail = true, delay = delay,
-        onArrive = function(x, y) burst(x, y, 16); flash(x, y, 30 * scale, r.w * 1.5, 0.35) end })
+        dur = 0.24, s0 = 95 * scale, s1 = 125 * scale, trail = true, delay = delay, ease = throw,
+        onArrive = function(x, y)
+          burst(x, y, 16); flash(x, y, 30 * scale, r.w * 1.5, 0.35)
+          -- each column lands as its school's impact (docs/54's rain row)
+          local name = school == "nature" and "poison_puff" or (imp and imp.sheet)
+          if name then sheetAt(name, x, y, { size = name == "holy_burst" and 0.45 or 0.85, shade = true }) end
+        end })
     end
     if spec.heavy then
       local cy = rows[1].y + rows[1].h / 2
       local cx = self.frame:GetWidth() / 2
+      if school == "fire" then sheetAt("explosion", cx, cy, { size = 1.3, delay = 0.25 }) end
       self:SpawnSprite({ school = school, x0 = cx, y0 = cy, x1 = cx, y1 = cy, dur = 0.6,
         s0 = 100 * scale, s1 = self.frame:GetWidth() * 0.8, aspect = 2.2, fade = "out", delay = 0.25 })
       self:SpawnSprite({ school = school, x0 = cx, y0 = cy, x1 = cx, y1 = cy, dur = 0.01, s0 = 1, s1 = 1,
@@ -1789,9 +3284,17 @@ function Board:SpellEffect(opts)
       ring(hx, hy, 40 * scale, self.frame:GetWidth() * 0.6, 0.5, 0.1)
       if self.shake then W.Shake(self.shake, impact.shake) end
     end
+    -- the nova's own sheet at the caster, and its school's on each it reaches
+    local novaSheet = Sig and Sig.KIND.nova[school]
+    if school == "holy" then sheetAt("holy_burst", hx, hy, { size = 0.9, shade = true }) end
     for _, r in ipairs(slotsOf(spec.side or "all")) do
       local cx, cy = center(r)
-      flash(cx, cy, 30 * scale, r.w * 1.3, 0.3, 0.18)
+      flash(cx, cy, 30 * scale, r.w * 1.3, 0.3, 0.12 + ripple(r))
+      local name = novaSheet or (imp and imp.sheet)
+      if name then
+        sheetAt(name, cx, cy, { size = name == "holy_burst" and 0.4 or 0.75, delay = 0.12 + ripple(r),
+          life = name == "freeze_form" and 0.25 or nil, base = r.y, shade = true })
+      end
     end
     if spec.side ~= "self" then
       local ex, ey = center(enemyHero)
@@ -1810,6 +3313,8 @@ function Board:SpellEffect(opts)
         fade = "inout", spin = 3, delay = 0.08 + 0.06 * i })
     end
     flash(cx, cy, r.w * 0.6, r.w * 1.5, 0.55)
+    -- the heal rising round it (heal_rise, docs/54)
+    sheetAt("heal_rise", cx, cy, { size = r.w / mw, base = r.y, shade = true })
   elseif kind == "swirl" then
     --[[ Motes orbiting the target and closing in, then a pop: the thing that
          was there is not what is there now. ]]
@@ -1826,12 +3331,21 @@ function Board:SpellEffect(opts)
         spin = 8, delay = 0.02 * k })
     end
     self:SpawnSprite({ school = school, x0 = cx, y0 = cy, x1 = cx, y1 = cy, dur = 0.01, s0 = 1, s1 = 1,
-      delay = 0.47, onArrive = function(x, y) land(x, y, r.w * 1.6, 20) end })
+      delay = 0.47, onArrive = function(x, y)
+        land(x, y, r.w * 1.6, 20)
+        -- a transformation pops in smoke (docs/54's swirl row)
+        local list = Sig and Sig.KIND.swirl[school]
+        if list and list[2] then sheetAt(list[2], x, y, { size = 0.85, tint = "grey", secondary = true }) end
+      end })
   elseif kind == "shield" then
     local r = tr or ownHero
     local cx, cy = center(r)
     local size = math.max(r.w, r.h) * 1.15
     ring(cx, cy, size * 2, size, 0.35)
+    -- the bubble forms round it and holds a moment (shield_form, docs/54)
+    sheetAt("shield_form", cx, cy, { size = size / (mw * 1.3), life = 0.3, fadeOut = 0.25, shade = true,
+      tint = school == "orb" and "grey" or school })
+    if school == "orb" then self:FXSound("fx_armor") end
     self:SpawnSprite({ school = school, shape = "ring", x0 = cx, y0 = cy, x1 = cx, y1 = cy,
       dur = 0.5, s0 = size, s1 = size * 1.05, fade = "inout", delay = 0.3 })
     flash(cx, cy, size * 0.4, size, 0.4, 0.3)
@@ -1854,37 +3368,31 @@ function Board:SpellEffect(opts)
       onArrive = function(x, y)
         burst(x, y, 18); flash(x, y, 30 * scale, 130 * scale, 0.4)
         ring(x, y, 30 * scale, 160 * scale, 0.4)
+        -- the sigil arms with its rune ring flaring (secret_burst, docs/55)
+        sheetAt("secret_burst", x, y, { size = 0.9, shade = true, rate = 1.2 })
       end })
     self:SpawnSprite({ school = school, x0 = sx, y0 = sy, x1 = hx, y1 = ty,
       dur = 0.45, s0 = 120 * scale, s1 = 60 * scale })
     self:SpawnSprite({ school = school, shape = "spark", x0 = sx, y0 = sy, x1 = hx, y1 = ty,
       dur = 0.45, s0 = 90 * scale, s1 = 44 * scale, spin = -4 })
   elseif kind == "summon" then
-    --[[ One flash per minion, at the right end of the board where they land. ]]
-    local rows = slotsOf("self")
-    local last = rows[#rows]
-    local n = spec.count or 1
-    for k = 1, n do
-      local cx, cy
-      if last then
-        cx, cy = center(last)
-        cx = cx + last.w * 1.05 * (k - (n > 1 and 0 or 1))
-        if L.field then cx = math.min(cx, L.field.x + L.field.w - last.w / 2) end
-      else
-        local field = L.field or { x = 0, w = self.frame:GetWidth() }
-        local hx, hy = center(ownHero)
-        cx, cy = field.x + field.w * k / (n + 1), hy + ownHero.h * 1.3 * (mine and 1 or -1)
-      end
-      local w = last and last.w or 90 * scale
-      flash(cx, cy, 30 * scale, w * 2, 0.45, 0.07 * (k - 1))
-      ring(cx, cy, 20 * scale, w * 1.6, 0.45, 0.07 * (k - 1))
-      burst(cx, cy, 12)
-    end
+    --[[ THE CALL, AT THE CASTER -- not the minions. They appear on their own
+         beats (Director: one per MINION_SUMMONED, stage:Summoned), each out of
+         its own puff at the seat it ends up in. This used to draw `count`
+         clouds at guessed seats at the end of the row, which matched neither
+         how many arrived (Unleash the Hounds) nor where (docs/55). ]]
+    local hx, hy = center(ownHero)
+    flash(hx, hy, 30 * scale, ownHero.w * 1.6, 0.4)
+    ring(hx, hy, 20 * scale, ownHero.w * 1.8, 0.45)
+    burst(hx, hy, 10)
   else -- glow
     local list = spec.side == "self" and slotsOf("self") or {}
     if #list == 0 then list = { tr or ownHero } end
     for k, r in ipairs(list) do
       local cx, cy = center(r)
+      -- one breath of the glow ring in the school's colour (docs/54's glow row)
+      sheetAt("glow_loop", cx, cy, { size = 0.9 * r.w / mw, life = 0.5, delay = 0.04 * (k - 1), rate = 1.3,
+        shade = k == 1 })
       self:SpawnSprite({ school = school, x0 = cx, y0 = cy + r.h * 0.5, x1 = cx, y1 = cy, dur = 0.55,
         s0 = r.w * 1.8, s1 = r.w * 0.9, fade = "inout", delay = 0.04 * (k - 1) })
       for j = 1, 3 do
@@ -1971,6 +3479,9 @@ function Board:ShatterHero(side)
     end
   end
   W.Burst(self.particles, "shatter", r.x + r.w / 2, r.y + r.h / 2, 40, fxRandom)
+  -- and it goes up in an explosion (docs/54's board events)
+  self:Sheet("explosion", r.x + r.w / 2, r.y + r.h / 2, { size = 0.85 * r.w / self:MinionW() })
+  self:Sheet("impact_heavy", r.x + r.w / 2, r.y + r.h / 2, { size = 1.2, tint = "fire", shade = true })
 end
 
 function Board:TickShards(dt)
@@ -2019,8 +3530,24 @@ function Board:ResetMatch()
   ns.Sounds.ResetMatch()
   for _, b in ipairs(self.burns or {}) do b.w.burning = false; b.w.frame:Hide() end
   self.burns, self.lastBurnSeq = {}, nil
+  -- the motion pass's own leftovers (docs/53): nothing carries into a new match
+  for _, list in ipairs({ self.jolts or {}, self.pops or {}, self.punches or {} }) do
+    for _, q in ipairs(list) do q.active, q.w, q.n = false, nil, nil end
+  end
+  for _, hit in ipairs(self.hitLabels or {}) do
+    hit.active, hit.jolt, hit.healthWidget = false, nil, nil
+    hit.frame:Hide(); hit.frame:SetScale(1)
+  end
+  self.lastStats, self.lastLayoutSeq, self.landedIdentity, self.fxSpeed = nil, nil, nil, 1
+  if self.ClearSprites then self:ClearSprites() end
+  -- the signature pass's own (docs/55): sheets, tethers, the dark, the flash
+  if self.ClearTethers then self:ClearTethers() end
+  if self.ClearOverlays then self:ClearOverlays() end
+  self.nextJoltHold, self.shownSeqs = nil, nil
+  if self.ClearPreviews then self:ClearPreviews() end
+  if self.revealCard then self.revealCard.frame:Hide() end
   self:ClearPlacementPreview()
-  self.presentedEventSeq = nil
+  self.presentedEventSeq, self.shownSeqs = nil, nil
   self.presentationLocked, self.pendingSnapshot, self.snapshot = false, nil, nil
   self:EndPlayAnimation()
   self.history, self.projectiles, self.tweens = {}, {}, {}
@@ -2138,11 +3665,18 @@ local HISTORY_BADGES = {
   ATTACK = {"hero_attack.tga", 0, .27, .72, 1},
   HERO_POWER = {"hero_power.tga", .06, .94, .02, .98},
   PLAY_CARD = {"mana_crystal.tga", .04, .98, .02, 1},
+  -- a Secret that triggered: its own gem, on the real card
+  SECRET_REVEALED = {"secret_sheathed.tga", 0, 1, 0, 1},
 }
 
+--[[ `action.kind == "SECRET_REVEALED"` records a Secret that triggered
+     (Main:AddRevealHistory). Unlike a Secret being PLAYED, the card is public
+     by then, so the opponent's is shown by name rather than hidden. ]]
 function Board:AddHistory(cardId, label, opponent, action, before, outcomes)
-  if action and action.kind ~= "PLAY_CARD" and action.kind ~= "HERO_POWER" and action.kind ~= "ATTACK" then return end
-  if opponent and isSecretCard(cardId) then cardId = nil; label = "Enemy: Secret" end
+  if action and action.kind ~= "PLAY_CARD" and action.kind ~= "HERO_POWER" and action.kind ~= "ATTACK"
+     and action.kind ~= "SECRET_REVEALED" then return end
+  local revealed = action and action.kind == "SECRET_REVEALED"
+  if opponent and not revealed and isSecretCard(cardId) then cardId = nil; label = "Enemy: Secret" end
   local target = cardId and before and (before.targetCardId or (before.defender and before.defender.cardId))
   table.insert(self.history, 1, {cardId=cardId, label=label, opponent=opponent, targetCardId=target,
     sourceStats=cardId and before and (action and action.kind == "ATTACK" and before.sourceStats
@@ -2247,6 +3781,10 @@ function Board:Relayout()
     self:SetPostGame(self.postGameState, self.postGameName)
   end
 
+  -- a refill caught mid-pop: its crystals are laid out afresh below
+  for _, p in ipairs(self.crystalPops or {}) do
+    if p.active then p.active = false; p.f:SetScale(1) end
+  end
   self.releasingWidgets = true
   poolReleaseAll(self.handPool, true)
   poolReleaseAll(self.handHitPool, true)
@@ -2327,8 +3865,7 @@ function Board:Relayout()
 
     --[[ The hovered card draws over everything; otherwise later cards draw over
          earlier ones, which is what makes a fan look like a fan. ]]
-    wdg.frame:SetFrameLevel(self.hoverIndex == i and HOVERED_LEVEL
-                                                  or (HAND_LEVEL + i))
+    self:StackHand(wdg, i)
 
     --[[ The hit area. It stays at the RESTING rect even while the picture is
          lifted, so the pointer keeps the card it is pointing at until it
@@ -2364,6 +3901,44 @@ function Board:Relayout()
        layer needs to address "their minion 3", so the two sides are recorded
        separately here and the stage looks them up by side. ]]
   self.myMinions, self.foeMinions = {}, {}
+  --[[ WHAT CHANGED SINCE THE LAST LAYOUT, for the motion pass (docs/53): a
+       minion that was not on the table pops in (a token, a summon -- never
+       the one that just landed, which already did), and a number that went
+       up or down punches. Only when the game has moved on: a resize or a
+       first draw of the table animates nothing. ]]
+  local moved = self.lastLayoutSeq ~= nil and (snap.eventSeq or 0) ~= self.lastLayoutSeq
+    and not snap.mulligan and not snap.over
+  local oldStats = self.lastStats or {}
+  local newStats = {}
+  local function settle(wdg, r, st, identity, cardOf)
+    -- whatever an interrupted animation left on this pooled widget goes
+    wdg.frame:SetScale(1)
+    W.SetDesaturated(wdg, false)
+    wdg.poseRect = nil          -- no sheet rides on a pose from before this layout
+    if not (identity and st) then return end
+    newStats[identity] = { atk = st.atk, health = st.health, shield = st.divineShield, taunt = st.taunt,
+                           cardId = cardOf }
+    if not moved then return end
+    local was = oldStats[identity]
+    if not was and not boardOrigins[identity] then
+      if identity ~= self.landedIdentity and not (self.previewed and self.previewed[identity]) then self:PopIn(wdg, r) end
+    elseif was then
+      if st.atk and was.atk and st.atk ~= was.atk then self:Punch(wdg, wdg.atk, st.atk > was.atk) end
+      if st.health and was.health and st.health ~= was.health then self:Punch(wdg, wdg.hp, st.health > was.health) end
+      if was.shield and not st.divineShield then self:ShieldBreak(r) end
+      -- Divine Shield GAINED forms round it, then the static bubble stands (docs/55)
+      if st.divineShield and not was.shield then
+        self:Sheet("shield_form", r.x + r.w / 2, r.y + r.h / 2, { size = 1.05, tint = "holy", owner = wdg,
+          life = 0.15, fadeOut = 0.2, shade = true })
+      end
+      if st.taunt and not was.taunt then self:PopIn(wdg, r, 0.88) end
+      -- TRANSFORMED (Polymorph's sheep, Hex's frog): the new one pops out of a puff
+      if was.cardId and cardOf and was.cardId ~= cardOf then
+        self:PopIn(wdg, r)
+        self:Sheet("smoke_puff", r.x + r.w / 2, r.y + r.h / 2, { size = 0.9, tint = "grey", secondary = true })
+      end
+    end
+  end
   for i, r in ipairs(L.boardSlots) do
     local wdg = poolAcquire(self.boardPool, f)
     self.myMinions[i] = wdg
@@ -2380,7 +3955,9 @@ function Board:Relayout()
          just dealt appeared not to have landed. ]]
     W.SetLiveStats(wdg, snap.boardStats and snap.boardStats[i])
     W.SetFaceDown(wdg, false)
-    self:PlaceCard(wdg, r, animate)
+    self:PlaceCard(wdg, r, animate, true)
+    settle(wdg, r, snap.boardStats and snap.boardStats[i], identity, snap.board and snap.board[i])
+    self:StackMinion(wdg, "self", i)
 
     --[[ READY TO ATTACK. Hearthstone rings every minion that can still swing,
          and without it you have to remember which of seven minions has already
@@ -2429,7 +4006,9 @@ function Board:Relayout()
     end
     W.SetLiveStats(wdg, snap.foeBoardStats and snap.foeBoardStats[i])
     W.SetFaceDown(wdg, false)
-    self:PlaceCard(wdg, r, animate)
+    self:PlaceCard(wdg, r, animate, true)
+    settle(wdg, r, snap.foeBoardStats and snap.foeBoardStats[i], identity, snap.foeBoard and snap.foeBoard[i])
+    self:StackMinion(wdg, "foe", i)
 
     --[[ A LEGAL TARGET is lit red while you are aiming something. The snapshot
          carries the legal set as instance ids; the board only has positions, so
@@ -2652,6 +4231,7 @@ function Board:Relayout()
     if shattered.self then self.hero.frame:SetAlpha(0) end
     if shattered.foe then self.foeHero.frame:SetAlpha(0) end
   end
+  self.lastStats, self.lastLayoutSeq, self.landedIdentity = newStats, snap.eventSeq or 0, nil
   self:LayoutSecrets(L, snap)
   self:LayoutChoosePrompt(L)
   self:LayoutMulligan(L, snap)
@@ -2718,6 +4298,7 @@ end
 local SECRET_GEMS = { HUNTER = "secret_hunter", MAGE = "secret_mage", PALADIN = "secret_paladin" }
 local function secretGem(pip, r, parent, class)
   local fr = pip.frame
+  pip.rect = r   -- where it pops when revealed (stage:PopSecret)
   fr:ClearAllPoints()
   -- Square, centred in the laid-out slot, so the gem never stretches.
   local s = math.min(r.w, r.h)
@@ -2865,7 +4446,7 @@ function Board:LayoutMulligan(L, snap)
       local wdg = poolAcquire(self.mulliganPool, f)
       cardApplyRect(wdg, r)
       if self.resolver then cardSetDescriptor(wdg, self.resolver:Card(cardId)) end
-      wdg.frame:SetFrameLevel(300)
+      wdg.frame:SetFrameLevel(MULLIGAN_LEVEL + i)
       wdg.mulliganIndex, wdg.mulliganRest = i, r
       local isMarked = m.marked[i]
       if isMarked then marked = marked + 1 end
@@ -2973,13 +4554,17 @@ function Board:SetHover(index)
   if index then ns.Sounds.PlayCardHover() end
   local keep={}
   for _,t in ipairs(self.tweens) do
-    if t.w.handIndex ~= old and t.w.handIndex ~= index then keep[#keep+1]=t end
+    if t.w.handIndex ~= old and t.w.handIndex ~= index then keep[#keep+1]=t
+    elseif t.flip and t.w.faceDown then W.SetFaceDown(t.w, false) end
   end
   self.tweens=keep
   self:ApplyHover()
   self:ReportHover()
 end
 
+--[[ The hover is deliberately NOT eased (docs/53 leaves it alone): it must
+     never lag the pointer (tests/test_presentation.lua, "hovering does not
+     tear the hand down"). ]]
 function Board:ApplyHover()
   for i, wdg in ipairs(self.handWidgets or {}) do
     local rect = self:HandRectFor(i)
@@ -2987,10 +4572,55 @@ function Board:ApplyHover()
     for _,t in ipairs(self.tweens) do if t.w==wdg then moving=true; break end end
     if rect and not moving then
       cardApplyRect(wdg, rect)
-      wdg.frame:SetFrameLevel(self.hoverIndex == i and HOVERED_LEVEL
-                                                    or (HAND_LEVEL + i))
+      self:StackHand(wdg, i)
     end
   end
+end
+
+--[[ THE MANA REFILLS (docs/53): at the start of your turn the full crystals
+     pop in one after another, left to right. Grown about their middles; a
+     layout puts every crystal straight back. ]]
+function Board:PopCrystals(full)
+  local used = self.crystalPool and self.crystalPool.used or {}
+  local rects = self.L and self.L.manaCrystals or {}
+  local F = feel()
+  self.crystalPops = self.crystalPops or {}
+  local n = 0
+  for i = 1, math.min(full or 0, #used) do
+    local r = rects[i]
+    if r then
+      n = n + 1
+      local p = self.crystalPops[n] or {}
+      self.crystalPops[n] = p
+      p.f, p.r, p.age, p.active = used[i].frame, r, -(n - 1) * (F.CRYSTAL_STAGGER or 0.045), true
+      p.f:SetScale(0.05); p.sparked = false
+    end
+  end
+  for i = n + 1, #self.crystalPops do self.crystalPops[i].active = false end
+end
+
+function Board:TickCrystals(dt)
+  local any = false
+  local F = feel()
+  local dur = F.CRYSTAL_POP_TIME or 0.2
+  local E = ns.Timeline and ns.Timeline.easing
+  for _, p in ipairs(self.crystalPops) do
+    if p.active then
+      p.age = p.age + dt
+      local v = math.max(0, math.min(1, p.age / dur))
+      local s = v >= 1 and 1 or math.max(0.05, E and E.backOut(v, 2.2) or v)
+      local r = p.r
+      p.f:SetScale(s)
+      p.f:ClearAllPoints()
+      p.f:SetPoint("BOTTOMLEFT", self.frame, "BOTTOMLEFT", (r.x + r.w * (1 - s) / 2) / s, (r.y + r.h * (1 - s) / 2) / s)
+      if p.age >= 0 and not p.sparked then
+        p.sparked = true
+        W.Burst(self.particles, "burst_blue", r.x + r.w / 2, r.y + r.h / 2, 3, fxRandom)
+      end
+      if v >= 1 then p.active = false else any = true end
+    end
+  end
+  return any
 end
 
 --[[ Draw the Choose One prompt, or take it down.
@@ -3130,6 +4760,7 @@ end
      that governs it lives in one tested place. ]]
 function Board:EndDrag(wdg)
   self:ClearPlacementPreview()
+  if wdg and wdg.handIndex then self:StackHand(wdg, wdg.handIndex) end
   if self.presentationLocked or (self.snapshot or {}).over then self.dragging=nil; self.dragAiming=nil; W.HideArrow(self.arrow); return false end
   if self.cancelledDrag == wdg then
     self.cancelledDrag = nil
@@ -3333,9 +4964,18 @@ end
 --[[ HEARTHSTONE'S CLICK PUFF: a soft ring of dust where you clicked the empty
      board, however often you click. Pooled and capped, so spam-clicking never
      grows the frame count. ]]
-Board.MAX_PUFFS = 8
+Board.MAX_PUFFS = 12
 function Board:ClickSurface(x, y)
   if not self:OnPlaySurface(x, y) then return false end
+  return self:Puff(x, y, math.max(40, math.min(96, (self.frame:GetHeight() or 720) * 0.085)))
+end
+
+--[[ A PUFF OF TABLE DUST (fx-dust) at (x, y), `size` pixels across: the
+     click puff, and since the motion pass (docs/53) a minion landing, a
+     minion breaking, a token appearing. `ring` makes it a low ring hugging
+     the table rather than a cloud -- a landing's shock. Same capped pool. ]]
+function Board:Puff(x, y, size, ring)
+  if not (x and y) then return false end
   self.puffs = self.puffs or {}
   local p
   for _, q in ipairs(self.puffs) do if not q.active then p = q; break end end
@@ -3362,7 +5002,8 @@ function Board:ClickSurface(x, y)
   end
   p.x, p.y, p.age, p.active = x, y, 0, true
   p.rot = fxRandom() * math.pi * 2
-  p.size = math.max(40, math.min(96, (self.frame:GetHeight() or 720) * 0.085))
+  p.size = size or 60
+  p.flat = ring and true or false
   self:TickPuffs(0)
   return true
 end
@@ -3399,8 +5040,10 @@ function Board:TickPuffs(dt)
         any = true
         local e = 1 - (1 - t) ^ 3
         local s1, s2 = p.size * (0.45 + 0.75 * e), p.size * (0.3 + 1.1 * e)
+        -- a landing's ring hugs the table: wide, low, and mostly the ring
+        if p.flat then s1 = s1 * 0.7 end
         p.tex:ClearAllPoints(); p.tex:SetPoint("CENTER", self.frame, "BOTTOMLEFT", p.x, p.y + 4 * e)
-        p.tex:SetSize(s1, s1 * 0.8); p.tex:SetAlpha(0.75 * (1 - t))
+        p.tex:SetSize(s1, s1 * 0.8); p.tex:SetAlpha((p.flat and 0.45 or 0.75) * (1 - t))
         p.ring:ClearAllPoints(); p.ring:SetPoint("CENTER", self.frame, "BOTTOMLEFT", p.x, p.y)
         p.ring:SetSize(s2, s2 * 0.55); p.ring:SetAlpha(0.45 * (1 - t) ^ 1.5)
         if p.tex.SetRotation then p.tex:SetRotation(p.rot + t * 0.6) end
@@ -3436,7 +5079,128 @@ function Board:Stage()
   local soundSnapshot=b.snapshot or {}
   local resolvedSnapshot=b.pendingSnapshot
   local playedSoundId=b.flyingCardId
-  function stage:Impact() b:PresentImpact() end
+  -- `noJolt`: the caller (an attack) knocks what it hit back itself
+  function stage:Impact(uptoSeq, noJolt, onlySeq) b:PresentImpact(nil, uptoSeq, noJolt, onlySeq) end
+  -- ---------------------------------------- the signature pass (docs/55)
+  -- a drawing block of a recipe step (Board:FXBlock)
+  function stage:Block(name, p, opts, ctx) return b:FXBlock(name, p, opts, ctx) end
+  function stage:Overlay(kind, alpha, tint) b:Overlay(kind, alpha, tint) end
+  function stage:MinionWidth() return b:MinionW() end
+  -- the layout the action leaves behind (counts from the resolved snapshot)
+  local function resolvedLayout(extraMine, extraFoe)
+    local snap = resolvedSnapshot
+    if not snap then return b.L end
+    return Layout.Compute({ width = b.frame:GetWidth(), height = b.frame:GetHeight(),
+      boardCount = math.min(7, #(snap.board or {}) + (extraMine or 0)),
+      foeBoardCount = math.min(7, #(snap.foeBoard or {}) + (extraFoe or 0)) })
+  end
+  --[[ A SUMMONED MINION APPEARS ON ITS OWN BEAT (docs/55): at the seat it
+       ends up in, popping out of its puff, one per minion the engine
+       summoned -- not all at once when the board is next drawn. The minions
+       already there slide apart to make room for it first (once per side),
+       to where the action leaves them. A token that did not survive the
+       action, or a board drawn already, shows nothing extra. ]]
+  local madeRoom = {}
+  function stage:Summoned(opts)
+    if not (b.presentationLocked and resolvedSnapshot and opts and opts.instanceId and not opts.isHero) then return end
+    for _, list in ipairs({ b.myMinions or {}, b.foeMinions or {} }) do
+      for _, w in ipairs(list) do if w.boardIdentity == opts.instanceId then return end end
+    end
+    local mine = opts.side == "self"
+    local stats = mine and resolvedSnapshot.boardStats or resolvedSnapshot.foeBoardStats
+    local ids = mine and resolvedSnapshot.board or resolvedSnapshot.foeBoard
+    local idx
+    for i, e in ipairs(stats or {}) do if e.instanceId == opts.instanceId then idx = i end end
+    if not (idx and ids and ids[idx]) then return end
+    local layout = resolvedLayout()
+    local row = mine and layout.boardSlots or layout.foeBoardSlots
+    local r = row and row[idx]
+    if not r then return end
+    if not madeRoom[opts.side] then
+      madeRoom[opts.side] = true
+      local list = mine and b.myMinions or b.foeMinions
+      for _, w in ipairs(list or {}) do
+        for j, e in ipairs(stats) do
+          if e.instanceId == w.boardIdentity and row[j] then b:PlaceCard(w, row[j], true, true) end
+        end
+      end
+    end
+    b:PreviewToken(ids[idx], stats[idx], r, opts.instanceId)
+  end
+  --[[ LORD JARAXXUS GOES UP INTO THE HERO'S FRAME (Cho.MOTION.heroTakeover):
+       the landed minion rises from its gap to the portrait, shrinking to it
+       and fading into the fire; `done` puts it away. ]]
+  function stage:Ascend(v, opts, done)
+    local w, r = b.summonPortrait, b.playLanding
+    if not (w and r and b.L) then return end
+    if done then w.frame:SetAlpha(0); w.frame:Hide(); return end
+    local hero = (opts and opts.mine == false) and b.L.foeHero or b.L.hero
+    local k = 1 + (math.min(hero.w / r.w, hero.h / r.h) * 0.9 - 1) * v
+    local cx = (r.x + r.w / 2) + ((hero.x + hero.w / 2) - (r.x + r.w / 2)) * v
+    local cy = (r.y + r.h / 2) + ((hero.y + hero.h / 2) - (r.y + r.h / 2)) * v
+    local rr = b.ascendRect or {}
+    b.ascendRect = rr
+    rr.x, rr.y, rr.w, rr.h = cx - r.w * k / 2, cy - r.h * k / 2, r.w * k, r.h * k
+    cardApplyRect(w, rr)
+    w.frame:SetAlpha(math.max(0, 1 - 0.9 * v)); w.frame:Show()
+    if b.flyingCard then b.flyingCard.frame:SetAlpha(0) end
+  end
+  function stage:SwapHero(side) b:SwapHero(side, resolvedSnapshot) end
+  function stage:Dissolve(mine, dur) return b:Dissolve(mine, dur) end
+  function stage:Strike(side, index, isHero, damage, ux, uy) b:Strike(side, index, isHero, damage, ux, uy) end
+  function stage:HoldNextJolt(seconds) b:HoldNextJolt(seconds) end
+  -- how many minions a side has on the table as it is drawn now
+  function stage:RowCount(side)
+    local list = (side == "foe") and b.foeMinions or b.myMinions
+    return list and #list or 0
+  end
+  -- from a minion to the middle of the table
+  function stage:CentreDelta(side, i)
+    local list = (side == "foe") and b.foeMinions or b.myMinions
+    local w = list and list[i]
+    local r = w and w.rect
+    local f = b.L and b.L.field
+    if not (r and f) then return nil end
+    return (f.x + f.w / 2) - (r.x + r.w / 2), (f.y + f.h / 2) - (r.y + r.h / 2)
+  end
+  --[[ From where a stolen minion stands to the seat it now has, in the
+       table as the action left it (the same layout EffectPoint uses for a
+       minion that was not there before). ]]
+  local function seatAfter(toSide, toIndex)
+    if not (b.L and toIndex) then return nil end
+    local snap = resolvedSnapshot
+    local layout = snap and Layout.Compute({ width = b.frame:GetWidth(), height = b.frame:GetHeight(),
+      boardCount = #(snap.board or {}), foeBoardCount = #(snap.foeBoard or {}) }) or b.L
+    return ((toSide == "foe") and layout.foeBoardSlots or layout.boardSlots)[toIndex]
+  end
+  function stage:GlideDelta(fromSide, fromIndex, toSide, toIndex)
+    local list = (fromSide == "foe") and b.foeMinions or b.myMinions
+    local w = list and list[fromIndex]
+    local r, to = w and w.rect, seatAfter(toSide, toIndex)
+    if not (r and to) then return nil end
+    return (to.x + to.w / 2) - (r.x + r.w / 2), (to.y + to.h / 2) - (r.y + r.h / 2)
+  end
+  --[[ ...and once it has arrived, the widget's rect IS its new seat, so the
+       layout that follows finds it already there instead of sliding it back
+       from where it started. ]]
+  function stage:Settle(fromSide, fromIndex, toSide, toIndex)
+    local list = (fromSide == "foe") and b.foeMinions or b.myMinions
+    local w = list and list[fromIndex]
+    local to = seatAfter(toSide, toIndex)
+    if not (w and to and w.rect) then return end
+    w.rect = { x = to.x, y = to.y, w = to.w, h = to.h }
+    w.poseRect = nil
+    cardApplyRect(w, w.rect)
+  end
+  -- pixels on this table per pixel of a 720-high one (Choreography.FEEL)
+  function stage:PixelScale()
+    local h = b.frame:GetHeight() or 720
+    return math.max(0.6, math.min(1.8, h / 720))
+  end
+  -- the table jolts ALONG a blow (ux, uy: its direction), on top of the shake
+  function stage:Kick(ux, uy, amount)
+    if b.shake then W.Kick(b.shake, (ux or 0) * (amount or 0), (uy or 0) * (amount or 0)) end
+  end
 
   --[[ An animation handle is bound to the widget AS IT IS NOW.
 
@@ -3455,13 +5219,72 @@ function Board:Stage()
     local h = {}
     local function live() return widget ~= nil and widget.gen == gen end
     local base=widget and widget.rect
-    local ox,oy,scale,rotation=0,0,1,widget and widget.lean or 0
+    local ox,oy,scale,rotation,scaleY=0,0,1,widget and widget.lean or 0,1
+    -- one rect, reused every frame: the card layout copies what it is given
+    local scratch = {}
     local function applyCard()
       if not (live() and base and widget.cost) then return false end
       frame:SetScale(1)
-      cardApplyRect(widget,{x=base.x+ox-base.w*(scale-1)/2,y=base.y+oy-base.h*(scale-1)/2,
-        w=base.w*scale,h=base.h*scale,rot=rotation,lean=base.lean})
+      local sw, sh = scale, scale * scaleY
+      scratch.x, scratch.y = base.x+ox-base.w*(sw-1)/2, base.y+oy-base.h*(sh-1)/2
+      scratch.w, scratch.h, scratch.rot, scratch.lean = base.w*sw, base.h*sh, rotation, base.lean
+      cardApplyRect(widget, scratch)
+      -- where it is drawn now, for a sheet riding on it (Board:Dissolve)
+      widget.poseRect = scratch
       return true
+    end
+    --[[ A widget that is not a card (a hero portrait) is moved by its anchor
+         and grown with SetScale. A frame's anchor offsets are counted in its
+         OWN scale, so they are divided by it, and the frame is moved by half
+         the growth so it swells about its middle rather than its corner. ]]
+    local function applyFrame()
+      if not (frame and live()) then return end
+      local r = widget.rect
+      local s = math.max(0.01, scale)
+      local w, hgt = r and r.w or frame:GetWidth(), r and r.h or frame:GetHeight()
+      frame:SetScale(s)
+      frame:ClearAllPoints()
+      frame:SetPoint("BOTTOMLEFT", b.frame, "BOTTOMLEFT",
+        ((r and r.x or 0) - (widget.padX or 0) + ox - w * (s - 1) / 2) / s,
+        ((r and r.y or 0) - (widget.padY or 0) + oy - hgt * (s - 1) / 2) / s)
+    end
+    --[[ THE ONE WRITE A FRAME (Choreography's rig): offset, scale, turn and a
+         vertical squash together, so the card is laid out once, not once per
+         property. ]]
+    function h:Pose(x, y, s, r, sy)
+      if not (frame and live()) then return h end
+      ox, oy, scale = x or 0, y or 0, math.max(.01, s or 1)
+      if r then rotation = r end
+      scaleY = sy or 1
+      if applyCard() then return h end
+      applyFrame()
+      return h
+    end
+    --[[ GREY: a dying minion drains of colour before it breaks. Undone by the
+         board's next layout (Relayout), whatever cut the death short. ]]
+    function h:Desaturate(on)
+      if live() then W.SetDesaturated(widget, on) end
+      return h
+    end
+    --[[ AN ATTACKER IS DRAWN OVER WHAT IT PASSES: above the other minions
+         and the heroes it may be swinging at, still under the spell layer so
+         the sparks of its own impact land on top of it. ]]
+    function h:Raise(on)
+      if not (frame and live()) then return h end
+      widget.baseLevel = widget.baseLevel or frame:GetFrameLevel()
+      frame:SetFrameLevel(on and (SPELL_LEVEL - 2) or widget.baseLevel)
+      return h
+    end
+    -- a puff of table dust where it stands, `size` in widths of it -- and,
+    -- as it breaks, the smoke it breaks away in (smoke_puff, docs/55)
+    function h:Puff(size)
+      local r = live() and widget.rect or nil
+      if r then
+        local x, y = r.x + r.w / 2 + ox, r.y + r.h * 0.4 + oy
+        b:Puff(x, y, r.w * (size or 1) * 0.8)
+        b:Sheet("smoke_puff", x, y + r.h * 0.1, { size = 0.75 * (size or 1), tint = "grey", rate = 1.15 })
+      end
+      return h
     end
     function h:Pos(x, y)
       if not frame or not live() then return h end
@@ -3537,14 +5360,17 @@ function Board:Stage()
     return handleFor(b.handPool.used[i])
   end
 
-  function stage:PlayDestination(slot, mine)
+  -- `gap`: the minion leaves the board again at once (Lord Jaraxxus), so the
+  -- resolved board has no seat for it: land it in a gap made for it (docs/55)
+  function stage:PlayDestination(slot, mine, gap)
     local from = b.flying and b.flyingCard.rect
     if not from then return nil end
     local count = mine == false and b.state.foeBoardCount or b.state.boardCount
+    local plus = gap and 1 or 0
     local layout = Layout.Compute({ width = b.frame:GetWidth(), height = b.frame:GetHeight(),
-      boardCount = resolvedSnapshot and #resolvedSnapshot.board or
+      boardCount = resolvedSnapshot and math.min(7, #resolvedSnapshot.board + (mine ~= false and plus or 0)) or
         (mine == false and b.state.boardCount or math.min(7,count + 1)),
-      foeBoardCount = resolvedSnapshot and #resolvedSnapshot.foeBoard or
+      foeBoardCount = resolvedSnapshot and math.min(7, #resolvedSnapshot.foeBoard + (mine == false and plus or 0)) or
         (mine == false and math.min(7,count + 1) or b.state.foeBoardCount) })
     local row = mine == false and layout.foeBoardSlots or layout.boardSlots
     local to = row[math.max(1, math.min(slot, #row))]
@@ -3554,7 +5380,10 @@ function Board:Stage()
              y = to.y + to.h / 2 - from.y - from.h / 2 }
   end
 
-  function stage:MorphMinion(v,slot,mine,instanceId)
+  --[[ `sx, sy`: the size it is drawn at over its slot (the slam brings it
+       down from large; the squash flattens and stretches it), about the
+       slot's middle. Without them, the plain settle from 1.12. ]]
+  function stage:MorphMinion(v,slot,mine,instanceId,sx,sy)
     local r=b.playLanding
     if not r or not b.flying then return end
     if not b.summonPortrait then
@@ -3564,7 +5393,6 @@ function Board:Stage()
     end
     local w=b.summonPortrait
     w.inPlay=true
-    cardSetDescriptor(w,b.flyingCard.descriptor)
     local snap=resolvedSnapshot or {}
     local stats=mine == false and snap.foeBoardStats or snap.boardStats
     local live
@@ -3574,23 +5402,87 @@ function Board:Stage()
     -- Never borrow a token's stats when a battlecry changes the row.
     local ids=mine == false and snap.foeBoard or snap.board
     if not instanceId and ids and ids[slot]==b.flyingCardId then live=stats and stats[slot] end
-    W.SetLiveStats(w,live)
-    local scale=1+0.12*(1-v)
-    cardApplyRect(w,{x=r.x-r.w*(scale-1)/2,y=r.y-r.h*(scale-1)/2,w=r.w*scale,h=r.h*scale})
+    --[[ The card and its stats once per play, not once per frame: each
+         re-lays the whole card out, and the slam and squash call this every
+         frame. A new play (a new flying-card generation) sets them again. ]]
+    if w.morphLive ~= live or w.morphGen ~= b.flyingCard.gen or w.morphDescriptor ~= b.flyingCard.descriptor then
+      w.morphLive, w.morphGen, w.morphDescriptor = live, b.flyingCard.gen, b.flyingCard.descriptor
+      cardSetDescriptor(w,b.flyingCard.descriptor)
+      W.SetLiveStats(w,live)
+    end
+    local kx=sx or (1+0.12*(1-v))
+    local ky=sy or kx
+    local m=b.morphRect or {}
+    b.morphRect=m
+    m.x,m.y,m.w,m.h=r.x-r.w*(kx-1)/2,r.y-r.h*(ky-1)/2,r.w*kx,r.h*ky
+    cardApplyRect(w,m)
     w.glow:Hide(); w.frame:SetAlpha(v); w.frame:Show()
     b.flyingCard.frame:SetAlpha(1-v)
+    -- remembered so the minion it becomes does not "pop in" a second time
+    if instanceId then b.landedIdentity=instanceId end
   end
 
-  function stage:LandingImpact()
+  --[[ THE THUMP: a ring of table dust, as wide as the minion was heavy, and a
+       burst of it -- a 1-drop barely stirs the table, an 8-drop raises a
+       cloud. A legendary lands with a gold shock ring as well. ]]
+  function stage:LandingImpact(cost, legendary)
     local r=b.playLanding
-    if r then W.Burst(b.particles,"summon_dust",r.x+r.w/2,r.y+r.h/2,12,fxRandom) end
+    if not r then return end
+    local F = ns.Choreography and ns.Choreography.FEEL or {}
+    local c = cost or 3
+    local size = r.w * ((F.PLAY_DUST_BASE or 0.9) + (F.PLAY_DUST_PER_COST or 0.09) * c)
+    local cx, cy = r.x + r.w / 2, r.y + r.h / 2
+    b:Puff(cx, cy - r.h * 0.1, size, true)
+    -- the ring of dust racing out along the table (dust_ring, docs/55),
+    -- as wide as the flat puff: a 1-drop stirs it, an 8-drop throws it
+    local FB = ns.Flipbook
+    local suggested = FB and FB.SHEETS.dust_ring and FB.SHEETS.dust_ring.suggestedSize or 1.9
+    b:Sheet("dust_ring", cx, cy - r.h * 0.1, { size = size / (b:MinionW() * suggested) * 1.25, squash = 0.78, tint = "sand" })
+    W.Burst(b.particles,"summon_dust",cx,cy,math.min(26, 8 + 2 * c),fxRandom)
+    if legendary then
+      b:SpawnSprite({ school = "holy", shape = "ring", x0 = cx, y0 = cy, x1 = cx, y1 = cy, dur = 0.5,
+        s0 = r.w * 0.6, s1 = r.w * 3, fade = "out" })
+      W.Burst(b.particles,"burst_gold",cx,cy,18,fxRandom)
+    end
+  end
+
+  --[[ WHERE A SPELL IS CAST FROM AND AIMED AT (Cho.PlaySpell): the casting
+       point -- your card rises to the left of the table, where Hearthstone
+       shows it, and the opponent's comes down to theirs -- as an offset from
+       the flying card and a scale, and the target as an offset from there. ]]
+  function stage:SpellAim(opts)
+    local from = b.flying and b.flyingCard.rect
+    if not (from and b.L) then return nil end
+    local mine = opts.mine ~= false
+    local show = b:ShowcaseRect(mine)
+    local fx, fy = from.x + from.w / 2, from.y + from.h / 2
+    local hx, hy = show.x + show.w / 2, show.y + show.h / 2
+    local hs = math.max(1, math.min(1.6, show.h * 0.8 / math.max(1, from.h)))
+    local L = b.L
+    local t
+    if opts.targeted then
+      if opts.targetIsHero then t = opts.targetSide == "self" and L.hero or L.foeHero
+      else t = (opts.targetSide == "self" and L.boardSlots or L.foeBoardSlots)[opts.targetIndex or 1] end
+    end
+    t = t or (mine and L.foeHero or L.hero)
+    return { hx = hx - fx, hy = hy - fy, hs = hs,
+             tx = t.x + t.w / 2 - hx, ty = t.y + t.h / 2 - hy }
   end
 
   --[[ A minion on a specific board. `side` is "self" or "foe"; the index is the
        board slot, left to right, exactly as the engine numbers it. ]]
-  function stage:Minion(side, i)
+  --[[ `instanceId`, when the caller knows it: the widget must still BE that
+       minion. A board already redrawn (an end-of-turn beat, which is not
+       held) has someone else in that slot -- the minion that died is not
+       there to animate, and its neighbour must not be animated instead. ]]
+  function stage:Minion(side, i, instanceId)
     local list = (side == "foe") and b.foeMinions or b.myMinions
-    return handleFor(list and list[i])
+    local w = list and list[i]
+    if instanceId and w and w.boardIdentity and w.boardIdentity ~= instanceId then
+      w = nil
+      for _, x in ipairs(list) do if x.boardIdentity == instanceId then w = x end end
+    end
+    return handleFor(w)
   end
 
   --[[ HOW FAR IT IS FROM THE ATTACKER TO WHAT IT IS HITTING.
@@ -3613,6 +5505,13 @@ function Board:Stage()
     end
     local a = rectFor(aSide, aIdx, aIsHero)
     local d = rectFor(dSide, dIdx, dIsHero)
+    --[[ a defender that is not on the table yet (Noble Sacrifice's Defender,
+         summoned by the Secret): its seat in the board the action leaves ]]
+    if a and not d and not dIsHero and resolvedSnapshot and dIdx then
+      local Lr = Layout.Compute({ width = b.frame:GetWidth(), height = b.frame:GetHeight(),
+        boardCount = #(resolvedSnapshot.board or {}), foeBoardCount = #(resolvedSnapshot.foeBoard or {}) })
+      d = ((dSide == "foe") and Lr.foeBoardSlots or Lr.boardSlots)[dIdx]
+    end
     if not (a and d) then return nil end
     return (d.x + d.w / 2) - (a.x + a.w / 2),
            (d.y + d.h / 2) - (a.y + a.h / 2)
@@ -3637,13 +5536,14 @@ function Board:Stage()
          centre. A shove after the board has been laid out again does
          nothing: the layout already put everyone where they belong. ]]
     local starts, row = {}, nil
-    function h:Shove(slot, amount, mine)
+    function h:Shove(slot, amount, mine, gap)
       if b.layoutEpoch ~= stagedLayout then return h end
       local used = (mine == false and b.foeMinions or b.myMinions) or {}
       if not row then
+        local plus = gap and 1 or 0
         local L=Layout.Compute({width=b.frame:GetWidth(),height=b.frame:GetHeight(),
-          boardCount=resolvedSnapshot and #resolvedSnapshot.board or math.min(7,stagedCounts.mine+(mine == false and 0 or 1)),
-          foeBoardCount=resolvedSnapshot and #resolvedSnapshot.foeBoard or math.min(7,stagedCounts.foe+(mine == false and 1 or 0))})
+          boardCount=resolvedSnapshot and math.min(7, #resolvedSnapshot.board + (mine ~= false and plus or 0)) or math.min(7,stagedCounts.mine+(mine == false and 0 or 1)),
+          foeBoardCount=resolvedSnapshot and math.min(7, #resolvedSnapshot.foeBoard + (mine == false and plus or 0)) or math.min(7,stagedCounts.foe+(mine == false and 1 or 0))})
         row=mine == false and L.foeBoardSlots or L.boardSlots
       end
       for i, wdg in ipairs(used) do
@@ -3656,6 +5556,7 @@ function Board:Stage()
           for j,entry in ipairs(newStats) do
             if entry.instanceId==oldStats[i].instanceId then targetIndex=j; break end
           end
+          if gap and targetIndex and targetIndex >= (slot or 1) then targetIndex = targetIndex + 1 end
         end
         local r,to = starts[i],targetIndex and row[targetIndex]
         if r and to then
@@ -3770,6 +5671,21 @@ function Board:Stage()
         end
       end
     end
+    --[[ BY IDENTITY FIRST (docs/55): the widget that IS this minion, else
+         where it stood before the last layout -- an end-of-turn beat plays
+         over a board already redrawn, and the index it remembers may now
+         be a different minion's slot. ]]
+    if opts.instanceId and not opts.isHero then
+      for _, list in ipairs({ b.myMinions or {}, b.foeMinions or {} }) do
+        for _, w in ipairs(list) do
+          if w.boardIdentity == opts.instanceId and w.rect then
+            return { x = w.rect.x + w.rect.w / 2, y = w.rect.y + w.rect.h / 2 }
+          end
+        end
+      end
+      local o = b.boardOrigins and b.boardOrigins[opts.instanceId]
+      if o and not b.presentationLocked then return { x = o.x + o.w / 2, y = o.y + o.h / 2 } end
+    end
     local r
     if opts.isHero then r = opts.side == "self" and b.L.hero or b.L.foeHero
     else r = (opts.side == "self" and b.L.boardSlots or b.L.foeBoardSlots)[opts.index or 1] end
@@ -3780,8 +5696,134 @@ function Board:Stage()
   function stage:AbilityBurst(point, kind)
     local schools = {deathrattle="fire", damage="hit_spark", heal="holy",
       summon="summon_dust", silence="arcane", battlecry="golden_sparkle",
-      buff="holy", transform="arcane"}
+      buff="holy", transform="arcane",
+      -- the outcomes that used to have no beat at all (Director:PlanEffects)
+      armor="impact", freeze="frost", bounce="card_motes", destroy="shatter",
+      steal="shadow", weapon="impact", mana="burst_blue", card="card_motes",
+      discard="fire", fatigue="shadow", immune="burst_gold", secret="burst_purple"}
     W.Burst(b.particles, schools[kind] or "arcane", point.x, point.y, 24, fxRandom)
+    --[[ Each state reads differently at a glance (docs/53): a buff SHIMMERS
+         upward, a freeze and a silence CLOSE IN on the minion as a ring, a
+         summon raises dust. Existing sprites only; at most a handful each. ]]
+    local u = b.frame:GetHeight() / 720
+    local x, y = point.x, point.y
+    if kind == "buff" then
+      for k = 1, 5 do
+        local ox = (k - 3) * 14 * u
+        b:SpawnSprite({ school = "holy", shape = "spark", x0 = x + ox, y0 = y - 30 * u, x1 = x + ox * 0.5,
+          y1 = y + 60 * u, dur = 0.45, s0 = 26 * u, s1 = 12 * u, fade = "inout", spin = 4, delay = 0.03 * k })
+      end
+    elseif kind == "freeze" or kind == "silence" then
+      local school = kind == "freeze" and "frost" or "arcane"
+      b:SpawnSprite({ school = school, shape = "ring", x0 = x, y0 = y, x1 = x, y1 = y, dur = 0.35,
+        s0 = 220 * u, s1 = 70 * u, fade = "inout" })
+      b:SpawnSprite({ school = school, x0 = x, y0 = y, x1 = x, y1 = y, dur = 0.3, s0 = 60 * u, s1 = 130 * u,
+        fade = "out", delay = 0.3 })
+    elseif kind == "summon" then
+      b:Puff(x, y - 10 * u, 110 * u)
+    end
+    --[[ ...and the sheet each one lands with (docs/54's board events, as
+         Signature.EVENT maps them): a heal rising, a buff glowing, a
+         freeze setting and holding, a minion destroyed in smoke. ]]
+    local mw = b:MinionW()
+    local base = y - mw * 0.65
+    if kind == "heal" then b:Sheet("heal_rise", x, y, { size = 1.0, tint = "holy", base = base, shade = true })
+    elseif kind == "buff" then b:Sheet("glow_loop", x, y, { size = 1.0, tint = "gold", life = 0.45, rate = 1.3, shade = true })
+    elseif kind == "freeze" then
+      b:Sheet("freeze_form", x, y, { size = 1.05, life = 0.55, fadeOut = 0.3, rate = 1.2 })
+      b:FXSound("fx_shatter")
+    elseif kind == "silence" then b:Sheet("arcane_burst", x, y, { size = 0.7, shade = true })
+    elseif kind == "transform" then
+      b:Sheet("arcane_burst", x, y, { size = 0.8, shade = true })
+      b:Sheet("smoke_puff", x, y, { size = 0.8, tint = "grey", secondary = true })
+    elseif kind == "destroy" then
+      b:Sheet("smoke_puff", x, y, { size = 0.95, tint = "dark" })
+      b:Sheet("impact_heavy", x, y, { size = 0.8, tint = "shadow", shade = true, secondary = true })
+    elseif kind == "deathrattle" then b:Sheet("ember_rise", x, y, { size = 1.0, life = 0.5, base = base })
+    elseif kind == "armor" then
+      b:Sheet("shield_form", x, y, { size = 1.4, tint = "grey", life = 0.3, shade = true })
+      b:FXSound("fx_armor")
+    elseif kind == "immune" then b:Sheet("shield_form", x, y, { size = 1.4, tint = "gold", shade = true })
+    elseif kind == "secret" then b:Sheet("secret_burst", x, y, { size = 1.1, tint = "arcane", shade = true })
+    elseif kind == "steal" then b:Sheet("shadow_burst", x, y, { size = 0.9 })
+    elseif kind == "discard" then b:Sheet("impact_fire", x, y, { size = 0.8 })
+    elseif kind == "weapon" or kind == "fatigue" then b:Sheet("impact_generic", x, y, { size = 0.8, shade = true })
+    elseif kind == "summon" then b:Sheet("smoke_puff", x, y, { size = 0.7, tint = "grey", secondary = true })
+    elseif kind == "bounce" then b:Sheet("smoke_puff", x, y, { size = 0.8, tint = "grey" })
+    elseif kind == "damage" then b:Sheet("impact_generic", x, y, { size = 0.7, secondary = true })
+    end
+  end
+
+  --[[ THE OPPONENT'S CARD, HELD UP TO BE READ (Cho's holdUp): at the left of
+       the table between the two boards, large enough to read its text, as
+       Hearthstone holds it. An offset from the flying card and a scale. ]]
+  function stage:Showcase(mine)
+    local from = b.flying and b.flyingCard.rect
+    if not (from and b.L) then return nil end
+    local r = b:ShowcaseRect(mine)
+    return { x = (r.x + r.w / 2) - (from.x + from.w / 2), y = (r.y + r.h / 2) - (from.y + from.h / 2),
+             scale = r.h / math.max(1, from.h) }
+  end
+
+  --[[ A REVEALED SECRET (Cho.SecretReveal): its gem pops, and its card comes
+       up face up beside its owner's hero -- the real card, for both players,
+       because once it has triggered it is public. ]]
+  --[[ The pips on screen are the DRAWN snapshot's: yours first, by name, then
+       theirs, anonymous. Theirs is popped only while more are drawn than the
+       latest state holds -- a reveal shown after the board already redrew
+       (an end-of-turn reveal is not presentation-locked) must not pop a
+       Secret that is still armed. ]]
+  function stage:PopSecret(side, cardId)
+    local drawn = b.snapshot or {}
+    local mineList = drawn.secrets or {}
+    local used = b.secretPool and b.secretPool.used or {}
+    local pip
+    if side == "self" then
+      for i, s in ipairs(mineList) do
+        if s.cardId == cardId and used[i] and used[i].frame:IsShown() then pip = used[i] end
+      end
+    else
+      local latest = b.pendingSnapshot or drawn
+      local shown, last = 0, nil
+      for i = #mineList + 1, #used do
+        if used[i] and used[i].frame:IsShown() then shown, last = shown + 1, used[i] end
+      end
+      if shown > (latest.foeSecretCount or 0) then pip = last end
+    end
+    local r = pip and pip.rect
+    if not r then return end
+    W.Burst(b.particles, "burst_purple", r.x + r.w / 2, r.y + r.h / 2, 22, fxRandom)
+    -- the sigil cracks and shatters in its class's colour (secret_burst, docs/55)
+    local printed = cardId and ns.PrintedCards and ns.PrintedCards[cardId]
+    local school = printed and ns.SpellFX and ns.SpellFX.SECRET_SCHOOL[printed.class] or "arcane"
+    b:Sheet("secret_burst", r.x + r.w / 2, r.y + r.h / 2, { size = 1.4, tint = school, shade = true })
+    pip.frame:Hide()
+  end
+  function stage:SecretCard(side, cardId)
+    if not (b.L and b.resolver and cardId) then return nil end
+    local w = b.revealCard
+    if not w then
+      w = makeCard(b.frame); w.frame:EnableMouse(false)
+      b.revealCard = w
+    end
+    w.gen = (w.gen or 0) + 1
+    w.frame:SetFrameLevel(430)
+    cardSetDescriptor(w, b.resolver:Card(cardId))
+    W.SetFaceDown(w, false)
+    cardApplyRect(w, b:SecretRevealRect(side))
+    w.frame:SetScale(1); w.frame:SetAlpha(0); w.frame:Show()
+    b.revealCardId = cardId
+    return handleFor(w)
+  end
+  function stage:EndSecretCard(side, cardId)
+    -- only its own card: the next reveal may already have taken the widget
+    if b.revealCard and (cardId == nil or b.revealCardId == cardId) then b.revealCard.frame:Hide() end
+  end
+  -- A discarded card is shown burning, as Hearthstone shows it to both players.
+  function stage:Discarded(side, cardId, entityId)
+    local L = b.L
+    if not L then return end
+    b:Discard(cardId, side == "self", entityId)
   end
 
   function stage:Projectile(mine, side, index, isHero, targeted, fromHero)
@@ -4113,16 +6155,29 @@ function Board:BeginPresentation()
        half across the gap, and aimed the spell at where they had stopped. ]]
   for _, t in ipairs(self.tweens) do
     if t.w and t.to then cardApplyRect(t.w, t.to) end
+    -- a drawn card caught mid-turn lands face up, not face down
+    if t.flip and t.w and t.w.faceDown then W.SetFaceDown(t.w, false) end
   end
   self.tweens = {}
 end
 
 function Board:EndPresentation()
   self:EndPlayAnimation()
+  -- a revealed Secret never outlives the presentation it belonged to
+  if self.revealCard then self.revealCard.frame:Hide() end
+  --[[ ...nor does anything a signature held up (docs/55): a hold or a loop,
+       a tether, the darkened table, a flash. One-shots finish on their own. ]]
+  if self.ClearFlips then self:ClearFlips(true) end
+  if self.ClearTethers then self:ClearTethers() end
+  if self.ClearOverlays then self:ClearOverlays() end
+  self.nextJoltHold = nil
+  -- the summoned minions shown early give way to the real ones (not popped again)
+  if self.ClearPreviews then self:ClearPreviews(true) end
   self.presentationLocked = false
   local snap = self.pendingSnapshot or self.snapshot
   self.pendingSnapshot = nil
   if snap then self:SetSnapshot(snap) end
+  self.previewed = nil
 end
 
 function Board:BeginPlayAnimation(handIndex, opponentCardId)
@@ -4142,11 +6197,14 @@ function Board:BeginPlayAnimation(handIndex, opponentCardId)
   if fromGhost then from = fromGhost end
   self.flyingCard.gen = (self.flyingCard.gen or 0) + 1
   self.flyingCard.inPlay = fromGhost and true or false
+  self.flyingCard.poseRect = nil
 
   cardApplyRect(self.flyingCard, { x = from.x, y = from.y,
                                    w = from.w, h = from.h, lean = from.lean })
   cardSetDescriptor(self.flyingCard, self.resolver:Card(cardId))
   W.SetFaceDown(self.flyingCard, opponentCardId and isSecretCard(cardId) or false)
+  -- a countered spell greys as it fizzles (Cho.PlaySpell): the next card does not
+  W.SetDesaturated(self.flyingCard, false)
   self.flyingCard.frame:SetAlpha(1)
   self.flyingCard.frame:SetScale(1)
   self.flyingCard.frame:Show()
