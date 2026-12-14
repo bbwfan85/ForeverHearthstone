@@ -982,6 +982,40 @@ function Main.PresentationSpeed(longest, queued, foe, revealing)
   if revealing then speed = math.min(Main.REVEAL_MAX_SPEED, speed) end
   return speed
 end
+--[[ THE PLAYER'S OWN SETTINGS (Settings > General), presentation only, so
+     neither can desync a duel: each client paces its own picture.
+
+       animSpeed     every match animation, times this (0.5x - 2x; 1 = as tuned)
+       foeCardHold   how long the opponent's played card is held up to be read
+                     (0.3 - 1.5s; Director.FOE_CARD_HOLD when never set)
+       hideFoeCard   do not hold it up at all: it plays straight from their hand ]]
+Main.ANIM_SPEEDS = { 0.5, 0.75, 1, 1.25, 1.5, 2 }
+Main.FOE_HOLDS = { 0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5 }
+function Main:AnimationSpeed()
+  local v = ForeverHearthstoneDB and ForeverHearthstoneDB.animSpeed
+  if type(v) ~= "number" then return 1 end
+  return math.max(Main.ANIM_SPEEDS[1], math.min(Main.ANIM_SPEEDS[#Main.ANIM_SPEEDS], v))
+end
+function Main:FoeCardHold()
+  local db = ForeverHearthstoneDB
+  if db and db.hideFoeCard then return 0 end
+  local v = db and db.foeCardHold
+  if type(v) ~= "number" then return ns.Director.FOE_CARD_HOLD end
+  return math.max(Main.FOE_HOLDS[1], math.min(Main.FOE_HOLDS[#Main.FOE_HOLDS], v))
+end
+-- the step of `list` nearest `v`, for a slider's knob
+function Main.NearestStep(list, v)
+  local best = 1
+  for i, s in ipairs(list) do
+    if math.abs(s - v) < math.abs(list[best] - v) then best = i end
+  end
+  return best
+end
+function Main:PlanAction(game, player, action, before)
+  self.director.foeCardHold = self:FoeCardHold()
+  return self.director:Plan(game, player, action, before)
+end
+
 function Main:RunPlans(plans, foe)
   if not plans or #plans == 0 then return 0 end
   local stage = self.board and self.board:Stage() or nil
@@ -996,7 +1030,7 @@ function Main:RunPlans(plans, foe)
     timelines[#timelines + 1] = tl
   end)
   local queued = self.presentQueue and #self.presentQueue or 0
-  local speed = Main.PresentationSpeed(longest, queued, foe, revealing)
+  local speed = Main.PresentationSpeed(longest, queued, foe, revealing) * self:AnimationSpeed()
   --[[ What the board draws for these timelines by itself -- a projectile's
        flight, a splat, a knock-back -- runs at the same speed, so a sped-up
        action's Fireball still lands on the beat its numbers do (docs/53). ]]
@@ -1223,7 +1257,7 @@ function Main:Animated(game, player, apply)
         self.board:AddHistory(cardId, (player == self.controller.me and "You: " or "Enemy: ") .. action.kind:lower():gsub("_", " "), player ~= self.controller.me, action, before, ns.Director.Outcomes(self.game or game, before))
       end
       if ok and self.director then
-        local plans = self.director:Plan(game, player, action, before)
+        local plans = self:PlanAction(game, player, action, before)
         self:AddRevealHistory(plans)
         self.lastShown = self:RunPlans(plans, player ~= self.controller.me)
       end
@@ -1459,7 +1493,7 @@ function Main:NewSession(peerName)
         self.board:AddHistory(cardId, (player == self.controller.me and "You: " or "Enemy: ") .. action.kind:lower():gsub("_", " "), player ~= self.controller.me, action, before, self.game and ns.Director.Outcomes(self.game, before))
       end
       if self.director then
-        local plans = self.director:Plan(self.game, player, action, self.pendingBefore)
+        local plans = self:PlanAction(self.game, player, action, self.pendingBefore)
         self:AddRevealHistory(plans)
         self:PresentRemote(plans, self.board and self.board.presentationLocked,
                            player ~= self.controller.me, self.pendingFlight)
@@ -2807,9 +2841,13 @@ function Main:OnReward(reward)
   -- the menu's "Open Packs (N)" counts what is waiting
   if reward.kind == "PACK" and self.hub and self.hub:IsShown() then self.hub:Layout() end
   if reward.kind == "PACK" then
-    self:PlayDropToast(ns.Choreography.PackDropToast, {
-      set = reward.set, total = reward.total, fromLevel = reward.fromLevel, count=reward.count,
-    })
+    -- Settings > "Pack drop pop-up: Off" keeps the pack and the chat line and
+    -- drops only the toast (the Preview button still plays it)
+    if not (ForeverHearthstoneDB and ForeverHearthstoneDB.hidePackToast) then
+      self:PlayDropToast(ns.Choreography.PackDropToast, {
+        set = reward.set, total = reward.total, fromLevel = reward.fromLevel, count=reward.count,
+      })
+    end
     if not reward.fromLevel then
       local n = reward.total or 1
       self:Print(("pack found! %d pack%s waiting -- /fh open to open them."):format(n, n == 1 and "" or "s"))
@@ -3191,6 +3229,14 @@ function Main:Settings(view)
     d.debug=W.MenuButton(d.panel,"",function()
       ForeverHearthstoneDB.debugMessages=not ForeverHearthstoneDB.debugMessages; self:Settings("general") end)
     d.debug:SetSize(380,32); d.debug:SetPoint("TOP",d.panel,"TOP",0,-170)
+    d.packToast=W.MenuButton(d.panel,"",function()
+      ForeverHearthstoneDB.hidePackToast=not ForeverHearthstoneDB.hidePackToast or nil; self:Settings("general") end)
+    d.packToast:SetSize(380,32); d.packToast:SetPoint("TOP",d.panel,"TOP",0,-210)
+    d.packToast:SetFrameLevel(d.panel:GetFrameLevel()+10)
+    d.foeCard=W.MenuButton(d.panel,"",function()
+      ForeverHearthstoneDB.hideFoeCard=not ForeverHearthstoneDB.hideFoeCard or nil; self:Settings("general") end)
+    d.foeCard:SetSize(380,32)   -- placed below, directly over the slider it switches
+    d.foeCard:SetFrameLevel(d.panel:GetFrameLevel()+10)
     -- the "player nearby" pop-up and being seen by nearby players (also on Social)
     d.social={}
     if ns.SocialUI then
@@ -3199,11 +3245,33 @@ function Main:Settings(view)
       d.social[2]=W.MenuButton(d.panel,"",function()
         ns.SocialUI:SetVisible(not ns.SocialUI:Visible()); self:Settings("general") end)
       for i,b in ipairs(d.social) do
-        b:SetSize(380,32); b:SetPoint("TOP",d.panel,"TOP",0,-170-i*40)
+        b:SetSize(380,32); b:SetPoint("TOP",d.panel,"TOP",0,-210-i*40)
         b:SetFrameLevel(d.panel:GetFrameLevel()+10)
       end
     end
-    d.socialDrop=#d.social*40
+    --[[ Under the switches: how fast match animations play; then whether the
+         opponent's played card is held up, and directly below that switch, for
+         how long (Main.ANIM_SPEEDS, FOE_HOLDS). ]]
+    d.sliders={}
+    for i,spec in ipairs({
+      {list=Main.ANIM_SPEEDS,key="animSpeed",get=function() return self:AnimationSpeed() end},
+      {list=Main.FOE_HOLDS,key="foeCardHold",get=function()
+        local v=ForeverHearthstoneDB.foeCardHold
+        return type(v)=="number" and v or ns.Director.FOE_CARD_HOLD end},
+    }) do
+      -- the speed slider, [the opponent's-card switch], its slider
+      local top=-170-(2+#d.social)*40-(i-1)*(62+40)
+      if i==2 then d.foeCard:SetPoint("TOP",d.panel,"TOP",0,top+40) end
+      local label=W.StyledText(d.panel,"pageText"); label:SetSize(600,24); label:SetPoint("TOP",d.panel,"TOP",0,top-2)
+      local slider=W.StepSlider(d.panel,{steps=#spec.list,
+        get=function() return Main.NearestStep(spec.list,spec.get()) end,
+        set=function(step) ForeverHearthstoneDB[spec.key]=spec.list[step]; self:Settings("general") end})
+      slider:SetPoint("TOP",d.panel,"TOP",0,top-28); slider:Layout(320)
+      slider:SetFrameLevel(d.panel:GetFrameLevel()+10)
+      d.sliders[i]={label=label,slider=slider}
+    end
+    -- everything above the blocked list: the switches, then the sliders
+    d.socialDrop=(#d.social+2)*40+#d.sliders*62+6
     d.blockTitle=W.StyledText(d.panel,"pageText"); d.blockTitle:SetSize(600,26); d.blockTitle:SetPoint("TOP",d.panel,"TOP",0,-222-d.socialDrop)
     d.rows={}
     for i=1,4 do
@@ -3238,6 +3306,18 @@ function Main:Settings(view)
   d.trackPrev:SetShown(track); d.trackNext:SetShown(track); d.current:SetShown(track)
   d.previewDrop:SetShown(odds)
   d.debug:SetShown(general); d.blockTitle:SetShown(general)
+  d.packToast:SetShown(general)
+  d.packToast.text:SetText("Pack drop pop-up: "..(ForeverHearthstoneDB.hidePackToast and "Off" or "On"))
+  d.foeCard:SetShown(general)
+  d.foeCard.text:SetText("Show opponent's played card: "..(ForeverHearthstoneDB.hideFoeCard and "Off" or "On"))
+  for _,s in ipairs(d.sliders) do s.label:SetShown(general); s.slider:SetShown(general); s.slider:Refresh() end
+  -- each says where it started, so a moved slider can be put back
+  local function withDefault(text,value,default,unit)
+    return text..(value==default and " (default)" or (" (default %g%s)"):format(default,unit))
+  end
+  d.sliders[1].label:SetText(withDefault(("Animation speed: %gx"):format(self:AnimationSpeed()),self:AnimationSpeed(),1,"x"))
+  d.sliders[2].label:SetText(ForeverHearthstoneDB.hideFoeCard and "Opponent's card shown for: off"
+    or withDefault(("Opponent's card shown for: %gs"):format(self:FoeCardHold()),self:FoeCardHold(),ns.Director.FOE_CARD_HOLD,"s"))
   for i,b in ipairs(d.social) do
     b:SetShown(general)
     if i==1 then b.text:SetText("Nearby player pop-up: "..(ns.SocialUI:PopupEnabled() and "On" or "Off"))
@@ -3281,6 +3361,8 @@ function Main:Settings(view)
   else
     d.panel:SetSize(860, 800)
   end
+  -- General can be the taller of the two with a long blocked list: fit what it is
+  d.panel:SetScale(math.max(.1,math.min(1,(UIParent:GetWidth()-32)/d.panel:GetWidth(),(UIParent:GetHeight()-32)/d.panel:GetHeight())))
   d:Show()
 end
 

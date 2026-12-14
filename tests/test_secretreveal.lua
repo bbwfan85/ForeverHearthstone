@@ -683,6 +683,14 @@ H.suite("opponent's card: held up to be read before it resolves, yours is not", 
       H.eq(main and main.sequence, sequence, id)
       local want = me == ACTOR and 0 or (id == "EX1_130" and D.FOE_SECRET_HOLD or D.FOE_CARD_HOLD)
       H.eq(main and main.opts.hold or 0, want, id .. (me == ACTOR and ": yours is not held" or ": theirs is held"))
+      -- the player's own setting (Settings > General) replaces the default:
+      -- a chosen length, or 0 for "do not hold it up"; a Secret is never longer
+      for _, chosen in ipairs({ 0, 0.3, 1.5 }) do
+        local dir = D.New({ player = me }); dir.foeCardHold = chosen
+        local m = mainOf(dir:Plan(g, ACTOR, action, before))
+        local expect = me == ACTOR and 0 or (id == "EX1_130" and math.min(D.FOE_SECRET_HOLD, chosen) or chosen)
+        H.eq(m and m.opts.hold or 0, expect, id .. ": held for the chosen " .. chosen)
+      end
       -- the held time is real: the card's own sequence is longer by it, and its
       -- effects (Arcane Explosion's damage) wait for it
       local log = perform(ns, plans)

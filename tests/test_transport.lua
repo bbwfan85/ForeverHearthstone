@@ -1162,6 +1162,62 @@ H.suite("privacy: settings undo an accidental block immediately",function(ns,H)
   end)
 end)
 
+--[[ Settings > General: how fast match animations play, whether the opponent's
+     played card is held up to be read, and for how long. ]]
+H.suite("settings: animation speed, and the opponent's card held up or not, for how long",function(ns,H)
+  withAddon(ns,function(Main)
+    H.eq(Main:AnimationSpeed(),1,"as tuned until it is set")
+    H.eq(Main:FoeCardHold(),ns.Director.FOE_CARD_HOLD,"and the hold is the director's")
+    Main:Settings("general")
+    local d=Main.settings
+    H.eq(d.sliders[1].label:GetText(),"Animation speed: 1x (default)")
+    H.eq(d.sliders[2].label:GetText(),("Opponent's card shown for: %gs (default)"):format(ns.Director.FOE_CARD_HOLD))
+    H.eq(d.foeCard.text:GetText(),"Show opponent's played card: On")
+    H.ok(d.sliders[1].slider:IsShown() and d.sliders[2].slider:IsShown() and d.foeCard:IsShown())
+    -- the wheel steps each slider; the range is 0.5x-2x and 0.3-1.5s
+    local wheel=function(s,delta) s:GetScript("OnMouseWheel")(s,delta) end
+    wheel(d.sliders[1].slider,1)
+    H.eq(ForeverHearthstoneDB.animSpeed,1.25); H.eq(d.sliders[1].label:GetText(),"Animation speed: 1.25x (default 1x)")
+    for _=1,10 do wheel(d.sliders[1].slider,1) end
+    H.eq(Main:AnimationSpeed(),2,"no faster than 2x")
+    for _=1,10 do wheel(d.sliders[2].slider,-1) end
+    H.eq(Main:FoeCardHold(),0.3,"no shorter than 0.3s")
+    for _=1,10 do wheel(d.sliders[2].slider,1) end
+    H.eq(Main:FoeCardHold(),1.5,"no longer than 1.5s")
+    H.eq(d.sliders[2].label:GetText(),("Opponent's card shown for: 1.5s (default %gs)"):format(ns.Director.FOE_CARD_HOLD))
+    -- not on the progression pages
+    Main:Settings("track"); H.notOk(d.sliders[1].slider:IsShown() or d.foeCard:IsShown())
+    Main:Settings("general")
+
+    -- the speed is applied to what a match plays
+    Main:StartPractice("MAGE","WARRIOR")
+    local reveal={ { sequence="SecretReveal", opts={ cardId="EX1_130", side="foe", at=0, duration=ns.Director.REVEAL_SECONDS } } }
+    H.eq(Main:RunPlans(reveal,true),ns.Director.REVEAL_SECONDS/2,"twice as fast takes half as long")
+    H.eq(Main.board.fxSpeed,2,"and the board's own effects keep time with it")
+    ForeverHearthstoneDB.animSpeed=0.5
+    H.eq(Main:RunPlans(reveal,true),ns.Director.REVEAL_SECONDS*2,"half speed takes twice as long")
+    ForeverHearthstoneDB.animSpeed=nil
+
+    -- the opponent's card: held for what the slider says, or not at all
+    local function holdOf()
+      local told
+      local real=Main.director.Plan
+      Main.director.Plan=function(dir) told=dir.foeCardHold; return {} end
+      Main:PlanAction(Main.game,3-Main.controller.me,{kind="END_TURN"},nil)
+      Main.director.Plan=real
+      return told
+    end
+    H.eq(holdOf(),1.5,"the director is told the chosen hold")
+    d.foeCard:Click()
+    H.eq(ForeverHearthstoneDB.hideFoeCard,true,"saved")
+    H.eq(d.foeCard.text:GetText(),"Show opponent's played card: Off")
+    H.eq(d.sliders[2].label:GetText(),"Opponent's card shown for: off")
+    H.eq(holdOf(),0,"off: not held up at all")
+    d.foeCard:Click()
+    H.eq(ForeverHearthstoneDB.hideFoeCard,nil); H.eq(holdOf(),1.5,"on again, at the length chosen")
+  end)
+end)
+
 --[[ Forever characters have a first and last name, and the name a challenge
      arrives under need not be the one UnitName shows for them. The player
      beside you is found by GUID (or by the menu's unit), not by name. ]]

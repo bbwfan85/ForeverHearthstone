@@ -212,7 +212,10 @@ function Director:Plan(game, player, action, before)
     local foe = player ~= self.me
     local hold = 0
     if foe then
-      hold = (printed and game:IsSecret(printed)) and Director.FOE_SECRET_HOLD or Director.FOE_CARD_HOLD
+      -- `self.foeCardHold`: the player's own setting (Main:PlanAction) --
+      -- seconds, or 0 for "do not hold their card up at all"
+      local shown = self.foeCardHold or Director.FOE_CARD_HOLD
+      hold = (printed and game:IsSecret(printed)) and math.min(Director.FOE_SECRET_HOLD, shown) or shown
     end
     if type == "MINION" then
       local played = before and before.playedInstanceId and game:EntityById(before.playedInstanceId)

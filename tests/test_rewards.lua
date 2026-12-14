@@ -411,6 +411,31 @@ H.suite("rewards: clicking a pack toast opens the pack room", function(ns, H)
   end)
 end)
 
+H.suite("rewards: the pack drop pop-up can be switched off in Settings", function(ns, H)
+  withAddon(ns, function(Main, ns)
+    Main:Settings("general")
+    local b = Main.settings.packToast
+    H.ok(b:IsShown()); H.eq(b.text:GetText(), "Pack drop pop-up: On")
+    b:Click()
+    H.eq(b.text:GetText(), "Pack drop pop-up: Off")
+    H.eq(ForeverHearthstoneDB.hidePackToast, true, "saved")
+    Main.settings:Hide()
+    local chat = #Stub.R.chat
+    Main:OnReward({ kind = "PACK", set = "HEARTHSTONE", total = 4 })
+    H.eq(#(Main.toastQueue or {}), 0); H.notOk(Main.toastPlaying, "no toast")
+    H.ok(Stub.R.chat[chat + 1]:find("pack found", 1, true), "chat still says so")
+    -- cards still toast, and the preview still plays
+    Main:OnReward({ kind = "CARD", cardId = "CS2_182", rarity = "COMMON" })
+    H.ok(Main.toastPlaying, "a card drop is not a pack pop-up")
+    Main:Settings("general"); Main.settings.packToast:Click()
+    H.eq(ForeverHearthstoneDB.hidePackToast, nil, "on again")
+    H.eq(Main.settings.packToast.text:GetText(), "Pack drop pop-up: On")
+    Main.settings:Hide()
+    Main:OnReward({ kind = "PACK", set = "HEARTHSTONE", total = 5 })
+    H.eq(#Main.toastQueue, 1, "the pack toast is queued behind the card")
+  end)
+end)
+
 H.suite("rewards: a raid boss inside an instance pays its Naxxramas card once", function(ns, H)
   withAddon(ns, function(Main, ns)
     _G.IsInInstance = function() return true, "raid" end
